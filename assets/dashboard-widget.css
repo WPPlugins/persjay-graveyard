@@ -1,0 +1,16 @@
+#pjgy_dashboard_widget .pjgy-dw-top{display:flex;align-items:center;gap:14px;padding-bottom:14px;border-bottom:1px solid #eef0f6}
+#pjgy_dashboard_widget .pjgy-dw-ring{position:relative;width:60px;height:60px;flex:0 0 60px}
+#pjgy_dashboard_widget .pjgy-dw-ring svg{display:block}
+#pjgy_dashboard_widget .pjgy-dw-ring b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:700;color:#14142b}
+#pjgy_dashboard_widget .pjgy-dw-text{flex:1;min-width:0}
+#pjgy_dashboard_widget .pjgy-dw-label{font-size:16px;font-weight:600;color:#14142b}
+#pjgy_dashboard_widget .pjgy-dw-sub{color:#6b6f8a;font-size:12px;margin-top:2px}
+#pjgy_dashboard_widget .pjgy-dw-logo{border-radius:7px;align-self:flex-start}
+#pjgy_dashboard_widget .pjgy-dw-issues{list-style:none;margin:10px 0 0;padding:0}
+#pjgy_dashboard_widget .pjgy-dw-issues li{position:relative;margin:0;padding:7px 0 7px 18px;border-bottom:1px solid #f1f2f7}
+#pjgy_dashboard_widget .pjgy-dw-issues li:last-child{border-bottom:0}
+#pjgy_dashboard_widget .pjgy-dw-issues li:before{content:"";position:absolute;left:2px;top:14px;width:8px;height:8px;border-radius:50%;background:#94a3b8}
+#pjgy_dashboard_widget .pjgy-dw-critical:before{background:#dc2626!important}
+#pjgy_dashboard_widget .pjgy-dw-warning:before{background:#f59e0b!important}
+#pjgy_dashboard_widget .pjgy-dw-tidy{margin:12px 0 0;padding:10px 12px;border-radius:8px;background:#e8f7ee;color:#15803d;font-weight:600}
+#pjgy_dashboard_widget .pjgy-dw-foot{margin:12px 0 0}
