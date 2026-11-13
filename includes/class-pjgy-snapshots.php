@@ -16,6 +16,7 @@ final class PJGY_Snapshots {
 	const KEEP_DAYS = 30;
 	const BATCH     = 500;
 	const PART_BYTES = 4194304; // Uncompressed bytes per data file.
+	const VERIFIED   = 'pjgy_verified';
 
 	/**
 	 * Registers snapshots and recovery for every plan.
@@ -29,6 +30,7 @@ final class PJGY_Snapshots {
 		add_action( 'admin_post_pjgy_download_snapshot', array( __CLASS__, 'handle_download' ) );
 		add_action( 'admin_post_pjgy_restore', array( __CLASS__, 'handle_restore' ) );
 		add_action( 'admin_post_pjgy_delete_snapshot', array( __CLASS__, 'handle_delete' ) );
+		add_action( 'admin_post_pjgy_verify_snapshot', array( __CLASS__, 'handle_verify' ) );
 		add_action( 'pjgy_purge_snapshots', array( __CLASS__, 'purge' ) );
 		add_action( 'init', array( __CLASS__, 'ensure_scheduled' ) );
 	}
@@ -450,6 +452,25 @@ final class PJGY_Snapshots {
 		return preg_match( '/^(data(-[0-9]{4})?[.]ndjson([.]gz)?|theme-[a-zA-Z0-9_.-]+[.]zip)$/D', $name );
 	}
 
+	/**
+	 * SHA-256 of every data file and theme archive in a snapshot folder, recorded in the
+	 * snapshot's meta so its integrity can be checked again later.
+	 *
+	 * @param string $dir Snapshot folder.
+	 * @return string[] file name => hash
+	 */
+	private static function hash_files( $dir ) {
+		$hashes = array();
+		foreach ( new FilesystemIterator( $dir ) as $file ) {
+			$name = $file->getFilename();
+			if ( self::archive_entry( $name ) ) {
+				$hashes[ $name ] = (string) hash_file( 'sha256', $file->getPathname() );
+			}
+		}
+		ksort( $hashes );
+		return $hashes;
+	}
+
 	private static function save_zip( $id, $dir ) {
 		$error = new WP_Error( 'pjgy_snapshot_zip', __( 'Could not create and verify the private ZIP snapshot.', 'persjay-graveyard' ) );
 		$zip = new ZipArchive();
@@ -600,6 +621,7 @@ final class PJGY_Snapshots {
 		$max_bytes = (int) apply_filters( 'pjgy_snapshot_max_bytes', 200 * MB_IN_BYTES );
 		$written   = 0;
 		$row_total = 0;
+		$per_table = array();
 		$error     = null;
 
 		// Remember each table's checksum, then read all rows inside one consistent snapshot, in key order.
@@ -659,6 +681,7 @@ final class PJGY_Snapshots {
 				$error = new WP_Error( 'pjgy_changed', __( 'A selected table changed while it was being saved, so nothing was deleted. Try again.', 'persjay-graveyard' ) );
 				break;
 			}
+			$per_table[ $table ] = $table_rows;
 		}
 
 		if ( $in_transaction ) {
@@ -687,6 +710,9 @@ final class PJGY_Snapshots {
 			'gz'      => $gz,
 			'parts'   => $writer['parts'](),
 			'checksums' => $checksums,
+			'table_rows' => $per_table,
+			'hashes'  => self::hash_files( $dir ),
+			'format'  => 2,
 			'site'    => home_url(),
 			'prefix'  => $wpdb->base_prefix,
 			'version' => PJGY_VERSION,
@@ -813,6 +839,8 @@ final class PJGY_Snapshots {
 			'rows'    => $count,
 			'gz'      => $gz,
 			'parts'   => $writer['parts'](),
+			'hashes'  => self::hash_files( $dir ),
+			'format'  => 2,
 			'site'    => home_url(),
 			'prefix'  => $wpdb->base_prefix,
 			'version' => PJGY_VERSION,
@@ -1256,6 +1284,11 @@ final class PJGY_Snapshots {
 		if ( ! $meta ) {
 			return false;
 		}
+		$verified = get_option( self::VERIFIED, array() );
+		if ( is_array( $verified ) && isset( $verified[ $id ] ) ) {
+			unset( $verified[ $id ] );
+			update_option( self::VERIFIED, $verified, false );
+		}
 		if ( isset( $meta['files'] ) ) {
 			global $wpdb;
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Snapshot storage table owned by this plugin; it must be read fresh, so results are not cached.
@@ -1396,8 +1429,8 @@ final class PJGY_Snapshots {
 		}
 		$error = new WP_Error( 'pjgy_export', __( 'Could not prepare the snapshot ZIP for download.', 'persjay-graveyard' ) );
 		$dir = $source . '/' . $id;
-		$data = 'data.ndjson' . ( ! empty( $meta['gz'] ) ? '.gz' : '' );
-		$entries = array( $data );
+		// Snapshots since 0.3.0 hold numbered data files; older ones hold a single data file.
+		$entries = self::data_files( $meta );
 		foreach ( (array) ( $meta['themes'] ?? array() ) as $theme ) {
 			$entries[] = 'theme-' . $theme . '.zip';
 		}
@@ -1407,7 +1440,7 @@ final class PJGY_Snapshots {
 			return $error;
 		}
 		$manifest = wp_json_encode( $meta );
-		$ready = false !== $manifest && $zip->addFromString( 'meta.json', $manifest );
+		$ready = false !== $manifest && $zip->addFromString( 'meta.json', $manifest ) && $zip->addFromString( 'README.txt', self::export_readme( $meta ) );
 		foreach ( $entries as $entry ) {
 			if ( ! self::archive_entry( $entry ) || ! is_file( $dir . '/' . $entry ) || ! $zip->addFile( $dir . '/' . $entry, $entry ) ) {
 				$ready = false;
@@ -1416,6 +1449,289 @@ final class PJGY_Snapshots {
 		}
 		$closed = $zip->close();
 		return $ready && $closed ? $file : $error;
+	}
+
+	/**
+	 * Plain-text guide shipped inside every downloaded snapshot ZIP.
+	 *
+	 * @param array $meta Snapshot meta.
+	 * @return string
+	 */
+	private static function export_readme( array $meta ) {
+		$lines = array(
+			'Persjay Graveyard snapshot ' . $meta['id'],
+			'Saved: ' . gmdate( 'Y-m-d H:i', (int) $meta['created'] ) . ' UTC from ' . ( isset( $meta['site'] ) ? $meta['site'] : '' ),
+			'',
+			'Files',
+			'- meta.json: what the snapshot holds, row counts and SHA-256 checksums of the data files.',
+			'- data-NNNN.ndjson(.gz): one JSON object per line, in order. {"table","create"} holds a table definition,',
+			'  {"table","row"} one row (values that are not UTF-8 are wrapped as {"b64": "..."}),',
+			'  {"option"} a saved option and {"cron"} a scheduled task.',
+			'- theme-*.zip: a removed theme folder.',
+			'',
+			'To restore on this site, use Persjay Graveyard > Snapshots > Restore.',
+			'Before relying on a snapshot, use Verify on the Snapshots screen. Test restores on a disposable copy of the site.',
+			'Table snapshots only cover the tables listed in meta.json. They do not replace a full site backup.',
+		);
+		return implode( "\n", $lines ) . "\n";
+	}
+
+	/**
+	 * Checks that a snapshot is complete and restorable, without changing anything:
+	 * the stored copy can be read, checksums match, every line is valid, every table has its
+	 * definition and the expected number of rows, theme archives open, and a restore would not
+	 * be blocked by an existing table.
+	 *
+	 * @param string $id Snapshot id.
+	 * @return array|WP_Error { ok:bool, time:int, checks: array[] (state: pass|fail|warn|info, text) }
+	 */
+	public static function verify( $id ) {
+		global $wpdb;
+
+		$meta = self::meta( $id );
+		if ( ! $meta ) {
+			return new WP_Error( 'pjgy_missing', __( 'That snapshot no longer exists.', 'persjay-graveyard' ) );
+		}
+
+		$checks = array();
+		$add    = static function ( $state, $text ) use ( &$checks ) {
+			$checks[] = array(
+				'state' => $state,
+				'text'  => $text,
+			);
+		};
+		$finish = static function () use ( &$checks, $id ) {
+			$ok = true;
+			foreach ( $checks as $check ) {
+				if ( 'fail' === $check['state'] ) {
+					$ok = false;
+				}
+			}
+			$result = array(
+				'ok'     => $ok,
+				'time'   => time(),
+				'checks' => $checks,
+			);
+			$all = get_option( self::VERIFIED, array() );
+			$all = is_array( $all ) ? $all : array();
+			$all[ $id ] = $result;
+			update_option( self::VERIFIED, $all, false );
+			return $result;
+		};
+
+		// 1. The stored copy can be read back in full.
+		$base = isset( $meta['files'] ) ? self::stage_database( $id, $meta['files'] ) : self::base_dir();
+		if ( ! is_wp_error( $base ) && is_file( $base . '/' . $id . '/snapshot.zip' ) ) {
+			$base = self::stage_zip( $base . '/' . $id . '/snapshot.zip', $id );
+		}
+		if ( is_wp_error( $base ) ) {
+			/* translators: %s: error message */
+			$add( 'fail', sprintf( __( 'The stored copy could not be read: %s', 'persjay-graveyard' ), $base->get_error_message() ) );
+			return $finish();
+		}
+		$add( 'pass', isset( $meta['files'] ) ? __( 'All stored parts were read back from the database.', 'persjay-graveyard' ) : __( 'The private ZIP opened and passed its consistency check.', 'persjay-graveyard' ) );
+		$dir = $base . '/' . $id;
+
+		// 2. Checksums recorded when the snapshot was made.
+		if ( ! empty( $meta['hashes'] ) && is_array( $meta['hashes'] ) ) {
+			$bad = array();
+			foreach ( $meta['hashes'] as $name => $hash ) {
+				if ( ! self::archive_entry( $name ) || ! is_file( $dir . '/' . $name ) || ! hash_equals( (string) $hash, (string) hash_file( 'sha256', $dir . '/' . $name ) ) ) {
+					$bad[] = $name;
+				}
+			}
+			$add(
+				$bad ? 'fail' : 'pass',
+				$bad
+					/* translators: %s: file names */
+					? sprintf( __( 'Checksums do not match for: %s.', 'persjay-graveyard' ), implode( ', ', $bad ) )
+					/* translators: %d: number of files */
+					: sprintf( _n( 'The SHA-256 checksum of %d file matches.', 'The SHA-256 checksums of all %d files match.', count( $meta['hashes'] ), 'persjay-graveyard' ), count( $meta['hashes'] ) )
+			);
+		} else {
+			$add( 'info', __( 'This snapshot was made before checksums were recorded, so its content is checked line by line instead.', 'persjay-graveyard' ) );
+		}
+
+		// 3. Every line is valid, tables have definitions and the expected rows.
+		$tables   = isset( $meta['tables'] ) ? (array) $meta['tables'] : array();
+		$creates  = array();
+		$rows     = array_fill_keys( $tables, 0 );
+		$extras   = 0;
+		$bad      = 0;
+		$unread   = array();
+		foreach ( self::data_files( $meta ) as $name ) {
+			$lines = self::read_lines( $dir . '/' . $name, ! empty( $meta['gz'] ) );
+			if ( null === $lines ) {
+				$unread[] = $name;
+				continue;
+			}
+			foreach ( $lines as $raw ) {
+				if ( '' === trim( $raw ) ) {
+					continue;
+				}
+				$line = json_decode( $raw, true );
+				if ( ! is_array( $line ) ) {
+					++$bad;
+				} elseif ( isset( $line['option'] ) || isset( $line['cron'] ) ) {
+					++$extras;
+				} elseif ( empty( $line['table'] ) || ! in_array( $line['table'], $tables, true ) ) {
+					++$bad;
+				} elseif ( isset( $line['create'] ) ) {
+					$expect = 'CREATE TABLE `' . str_replace( '`', '``', $line['table'] ) . '`';
+					if ( 0 === strpos( (string) $line['create'], $expect ) ) {
+						$creates[ $line['table'] ] = true;
+					} else {
+						++$bad;
+					}
+				} elseif ( isset( $line['row'] ) && is_array( $line['row'] ) ) {
+					++$rows[ $line['table'] ];
+				} else {
+					++$bad;
+				}
+			}
+		}
+		if ( $unread ) {
+			/* translators: %s: file names */
+			$add( 'fail', sprintf( __( 'Data files are missing or cannot be decoded: %s.', 'persjay-graveyard' ), implode( ', ', $unread ) ) );
+		}
+		$add(
+			$bad ? 'fail' : 'pass',
+			$bad
+				/* translators: %d: number of lines */
+				? sprintf( _n( '%d data line is damaged or unexpected.', '%d data lines are damaged or unexpected.', $bad, 'persjay-graveyard' ), $bad )
+				: __( 'Every data line is valid.', 'persjay-graveyard' )
+		);
+
+		foreach ( $tables as $table ) {
+			if ( empty( $creates[ $table ] ) ) {
+				/* translators: %s: table name */
+				$add( 'fail', sprintf( __( 'The definition of %s is missing.', 'persjay-graveyard' ), $table ) );
+			}
+		}
+		if ( $tables ) {
+			$mismatch = array();
+			if ( ! empty( $meta['table_rows'] ) && is_array( $meta['table_rows'] ) ) {
+				foreach ( $meta['table_rows'] as $table => $expected ) {
+					if ( ! isset( $rows[ $table ] ) || (int) $expected !== $rows[ $table ] ) {
+						$mismatch[] = $table;
+					}
+				}
+			} elseif ( array_sum( $rows ) !== (int) $meta['rows'] ) {
+				$mismatch = $tables;
+			}
+			$add(
+				$mismatch ? 'fail' : 'pass',
+				$mismatch
+					/* translators: %s: table names */
+					? sprintf( __( 'Row counts do not match what was saved for: %s.', 'persjay-graveyard' ), implode( ', ', $mismatch ) )
+					/* translators: 1: number of rows, 2: number of tables */
+					: sprintf( __( 'All %1$s rows of %2$d tables are present.', 'persjay-graveyard' ), number_format_i18n( array_sum( $rows ) ), count( $tables ) )
+			);
+		}
+		if ( ! empty( $meta['options'] ) || ! empty( $meta['cron'] ) ) {
+			// "rows" counts every saved option and task, plus one per theme archive.
+			$expected = (int) $meta['rows'] - count( isset( $meta['themes'] ) ? (array) $meta['themes'] : array() );
+			$add(
+				$extras !== $expected ? 'fail' : 'pass',
+				/* translators: %d: number of items */
+				sprintf( _n( '%d saved option or scheduled task is present.', '%d saved options and scheduled tasks are present.', $extras, 'persjay-graveyard' ), $extras )
+			);
+		}
+
+		// 4. Theme archives open.
+		foreach ( isset( $meta['themes'] ) ? (array) $meta['themes'] : array() as $slug ) {
+			$zip  = class_exists( 'ZipArchive' ) ? new ZipArchive() : null;
+			$path = $dir . '/theme-' . $slug . '.zip';
+			$good = $zip && is_file( $path ) && true === $zip->open( $path, ZipArchive::CHECKCONS ) && $zip->numFiles > 0;
+			if ( $zip && $good ) {
+				$zip->close();
+			}
+			/* translators: %s: theme folder */
+			$add( $good ? 'pass' : 'fail', sprintf( $good ? __( 'The archive of theme %s opens.', 'persjay-graveyard' ) : __( 'The archive of theme %s is missing or damaged.', 'persjay-graveyard' ), $slug ) );
+		}
+
+		// 5. Would a restore on this site go ahead?
+		foreach ( $tables as $table ) {
+			if ( 0 !== strpos( $table, $wpdb->base_prefix ) ) {
+				$add( 'warn', __( 'It was made with a different table prefix, so it cannot be restored on this site.', 'persjay-graveyard' ) );
+				break;
+			}
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table ) ) ) ) {
+				/* translators: %s: table name */
+				$add( 'warn', sprintf( __( 'The table %s exists now. A restore would stop until it is renamed or deleted.', 'persjay-graveyard' ), $table ) );
+			}
+		}
+
+		return $finish();
+	}
+
+	/**
+	 * Last verification result of a snapshot, if any.
+	 *
+	 * @param string $id Snapshot id.
+	 * @return array|null
+	 */
+	public static function verification( $id ) {
+		$all = get_option( self::VERIFIED, array() );
+		return is_array( $all ) && isset( $all[ $id ] ) ? $all[ $id ] : null;
+	}
+
+	/** Handles the Verify button. */
+	public static function handle_verify() {
+		check_admin_referer( 'pjgy_verify_snapshot' );
+		if ( ! current_user_can( PJGY_Cleanup::capability() ) ) {
+			wp_die( esc_html__( 'You are not allowed to do this.', 'persjay-graveyard' ), 403 );
+		}
+
+		$id     = isset( $_POST['snapshot'] ) ? sanitize_text_field( wp_unslash( $_POST['snapshot'] ) ) : '';
+		$result = self::verify( $id );
+		if ( is_wp_error( $result ) ) {
+			self::flash( 'error', $result->get_error_message() );
+		} elseif ( $result['ok'] ) {
+			self::flash( 'success', __( 'Snapshot verified: it is complete and readable. See the Check column for details.', 'persjay-graveyard' ) );
+		} else {
+			self::flash( 'error', __( 'The snapshot failed verification. See the Check column for details, and keep a full site backup.', 'persjay-graveyard' ) );
+		}
+
+		wp_safe_redirect( PJGY_Admin::page_url( 'snapshots' ) );
+		exit;
+	}
+
+	/**
+	 * The Check cell of a snapshot row.
+	 *
+	 * @param string $id Snapshot id.
+	 */
+	private static function print_verification( $id ) {
+		$result = self::verification( $id );
+		if ( ! $result ) {
+			echo '<span class="description">' . esc_html__( 'Not verified yet', 'persjay-graveyard' ) . '</span>';
+			return;
+		}
+		$warns = 0;
+		foreach ( $result['checks'] as $check ) {
+			if ( 'warn' === $check['state'] ) {
+				++$warns;
+			}
+		}
+		$label = $result['ok']
+			? ( $warns ? __( 'Passed, with notes', 'persjay-graveyard' ) : __( 'Passed', 'persjay-graveyard' ) )
+			: __( 'Failed', 'persjay-graveyard' );
+		echo '<details class="pjgy-why"><summary><span class="pjgy-badge pjgy-verify-' . esc_attr( $result['ok'] ? ( $warns ? 'warn' : 'pass' ) : 'fail' ) . '">' . esc_html( $label ) . '</span></summary>';
+		echo '<ul class="pjgy-evidence">';
+		$tones = array(
+			'pass' => 'ok',
+			'fail' => 'warn',
+			'warn' => 'against',
+			'info' => 'neutral',
+		);
+		foreach ( $result['checks'] as $check ) {
+			echo '<li class="pjgy-ev-' . esc_attr( isset( $tones[ $check['state'] ] ) ? $tones[ $check['state'] ] : 'neutral' ) . '">' . esc_html( $check['text'] ) . '</li>';
+		}
+		echo '</ul></details>';
+		/* translators: %s: time, e.g. "5 minutes" */
+		echo '<small class="description">' . esc_html( sprintf( __( '%s ago', 'persjay-graveyard' ), human_time_diff( (int) $result['time'], time() ) ) ) . '</small>';
 	}
 
 	/** Handles the Delete button. */
@@ -1487,30 +1803,63 @@ final class PJGY_Snapshots {
 	}
 
 	public static function render() {
-		$mode = self::database_mode() ? __( 'Database', 'persjay-graveyard' ) : __( 'Private ZIP files', 'persjay-graveyard' );
-		/* translators: %s: storage method. */
-		echo '<p>' . esc_html( sprintf( __( 'New snapshots are saved to: %s.', 'persjay-graveyard' ), $mode ) ) . ' ';
-		echo '<a href="' . esc_url( PJGY_Admin::page_url( 'snapshot-settings' ) ) . '">' . esc_html__( 'Snapshot settings', 'persjay-graveyard' ) . '</a></p>';
-
-		$private = self::base_dir();
-		if ( is_wp_error( $private ) && ( ! self::database_mode() || get_option( 'pjgy_dir_key' ) || defined( 'PJGY_SNAPSHOT_PRIVATE_ROOT' ) ) ) {
-			echo '<p class="description">' . esc_html( $private->get_error_message() ) . '</p>';
-		}
-		$snaps = self::all();
-		$database_bytes = 0;
+		$database = self::database_mode();
+		$snaps    = self::all();
+		$used     = 0;
 		foreach ( $snaps as $snap ) {
 			if ( isset( $snap['files'] ) ) {
-				$database_bytes += $snap['bytes'];
+				$used += $snap['bytes'];
 			}
 		}
-		/* translators: %s: formatted storage used. */
-		echo '<p class="description">' . esc_html( sprintf( __( 'Database snapshots use %s. Limits are 64 MB per snapshot and 256 MB total. Changing storage applies to new snapshots.', 'persjay-graveyard' ), size_format( $database_bytes ) ) ) . '</p>';
 
-		/* translators: %d: days */
-		echo '<p class="description">' . esc_html( sprintf( __( 'A snapshot is saved automatically before tables are deleted. Snapshots expire after %d days and are removed during scheduled cleanup.', 'persjay-graveyard' ), self::retention_days() ) ) . '</p>';
+		PJGY_Admin::intro(
+			__( 'A snapshot is saved automatically before anything is deleted, so you can restore it.', 'persjay-graveyard' ),
+			array(
+				/* translators: %d: days */
+				sprintf( __( 'Snapshots expire after %d days and are removed during scheduled cleanup.', 'persjay-graveyard' ), self::retention_days() ),
+				__( 'Database storage allows up to 64 MB per snapshot and 256 MB in total. Changing storage applies to new snapshots only.', 'persjay-graveyard' ),
+				__( 'Verify reads a snapshot back without changing anything: the stored copy, checksums, every data line, row counts, theme archives, and whether a restore would be blocked.', 'persjay-graveyard' ),
+				__( 'For full confidence, also test a restore on a disposable copy of the site.', 'persjay-graveyard' ),
+				class_exists( 'ZipArchive' ) ? __( 'ZIP downloads contain snapshot data. Keep downloaded copies in a safe place.', 'persjay-graveyard' ) : '',
+				__( 'Snapshots only cover what was removed. They do not replace a full site backup.', 'persjay-graveyard' ),
+			)
+		);
 
-		if ( $snaps && class_exists( 'ZipArchive' ) ) {
-			echo '<p class="description">' . esc_html__( 'ZIP downloads contain snapshot data. Keep downloaded copies in a safe place.', 'persjay-graveyard' ) . '</p>';
+		$facts = array(
+			array(
+				'label' => __( 'Saved to', 'persjay-graveyard' ),
+				'value' => $database ? __( 'Database', 'persjay-graveyard' ) : __( 'Private ZIP files', 'persjay-graveyard' ),
+				'url'   => PJGY_Admin::page_url( 'snapshot-settings' ),
+				'link'  => __( 'Change', 'persjay-graveyard' ),
+			),
+		);
+		if ( $database || $used ) {
+			$facts[] = array(
+				'label' => __( 'Database space used', 'persjay-graveyard' ),
+				/* translators: %s: size used */
+				'value' => sprintf( __( '%s of 256 MB', 'persjay-graveyard' ), size_format( $used ) ),
+				'tone'  => $used > 200 * MB_IN_BYTES ? 'warn' : '',
+			);
+		}
+		$facts[] = array(
+			'label' => __( 'Kept for', 'persjay-graveyard' ),
+			/* translators: %d: days */
+			'value' => sprintf( _n( '%d day', '%d days', self::retention_days(), 'persjay-graveyard' ), self::retention_days() ),
+		);
+		$facts[] = array(
+			'label' => __( 'Snapshots', 'persjay-graveyard' ),
+			'value' => number_format_i18n( count( $snaps ) ),
+		);
+		PJGY_Admin::facts( $facts );
+
+		// Only a real problem gets a notice: ZIP storage chosen (or configured) but unusable.
+		$private = self::base_dir();
+		if ( is_wp_error( $private ) ) {
+			if ( ! $database ) {
+				echo '<div class="notice notice-warning inline pjgy-notice"><p>' . esc_html( $private->get_error_message() ) . '</p></div>';
+			} elseif ( get_option( 'pjgy_snapshot_private_root' ) || defined( 'PJGY_SNAPSHOT_PRIVATE_ROOT' ) ) {
+				echo '<p class="description">' . esc_html__( 'The private ZIP folder you set is not usable, so snapshots are saved to the database.', 'persjay-graveyard' ) . ' <a href="' . esc_url( PJGY_Admin::page_url( 'snapshot-settings' ) ) . '">' . esc_html__( 'Check the folder', 'persjay-graveyard' ) . '</a></p>';
+			}
 		}
 
 		if ( ! $snaps ) {
@@ -1519,7 +1868,7 @@ final class PJGY_Snapshots {
 		}
 
 		echo '<table class="widefat striped pjgy-table"><thead><tr>';
-		foreach ( array( __( 'Saved', 'persjay-graveyard' ), __( 'Contents', 'persjay-graveyard' ), __( 'Items', 'persjay-graveyard' ), __( 'Storage', 'persjay-graveyard' ), __( 'Size', 'persjay-graveyard' ), __( 'Expires', 'persjay-graveyard' ), '' ) as $head ) {
+		foreach ( array( __( 'Saved', 'persjay-graveyard' ), __( 'Contents', 'persjay-graveyard' ), __( 'Items', 'persjay-graveyard' ), __( 'Storage', 'persjay-graveyard' ), __( 'Size', 'persjay-graveyard' ), __( 'Expires', 'persjay-graveyard' ), __( 'Check', 'persjay-graveyard' ), '' ) as $head ) {
 			echo '<th>' . esc_html( $head ) . '</th>';
 		}
 		echo '</tr></thead><tbody>';
@@ -1534,7 +1883,12 @@ final class PJGY_Snapshots {
 			echo '<td>' . esc_html( size_format( $snap['bytes'] ) ) . '</td>';
 			echo '<td>' . esc_html( wp_date( get_option( 'date_format' ), $snap['created'] + $days * DAY_IN_SECONDS ) ) . '</td>';
 			echo '<td>';
+			self::print_verification( $snap['id'] );
+			echo '</td>';
+			echo '<td>';
 			self::row_button( 'pjgy_restore', 'pjgy_restore', $snap['id'], __( 'Restore', 'persjay-graveyard' ), 'button button-primary' );
+			echo ' ';
+			self::row_button( 'pjgy_verify_snapshot', 'pjgy_verify_snapshot', $snap['id'], __( 'Verify', 'persjay-graveyard' ), 'button' );
 			echo ' ';
 			if ( class_exists( 'ZipArchive' ) ) {
 				self::row_button( 'pjgy_download_snapshot', 'pjgy_download_snapshot', $snap['id'], __( 'Download ZIP', 'persjay-graveyard' ), 'button' );

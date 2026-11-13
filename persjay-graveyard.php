@@ -3,7 +3,7 @@
  * Plugin Name:       Persjay Graveyard
  * Plugin URI:        https://persjay.com/plugins/persjay-graveyard/
  * Description:       Find dead, abandoned and leftover plugin clutter, see what it costs, and clean it up safely.
- * Version:           0.3.0
+ * Version:           0.3.1
  * Requires at least: 6.2
  * Requires PHP:      7.4
  * Author:            Jaypee Peros
@@ -24,7 +24,7 @@ if ( defined( 'PJGY_FILE' ) ) {
 	return;
 }
 
-define( 'PJGY_VERSION', '0.3.0' );
+define( 'PJGY_VERSION', '0.3.1' );
 define( 'PJGY_FILE', __FILE__ );
 define( 'PJGY_DIR', plugin_dir_path( __FILE__ ) );
 define( 'PJGY_URL', plugin_dir_url( __FILE__ ) );
@@ -32,6 +32,8 @@ define( 'PJGY_URL', plugin_dir_url( __FILE__ ) );
 require_once PJGY_DIR . 'includes/class-pjgy-scanner.php';
 require_once PJGY_DIR . 'includes/class-pjgy-plans.php';
 require_once PJGY_DIR . 'includes/class-pjgy-score.php';
+require_once PJGY_DIR . 'includes/class-pjgy-explain.php';
+require_once PJGY_DIR . 'includes/class-pjgy-history.php';
 require_once PJGY_DIR . 'includes/class-pjgy-cleanup.php';
 require_once PJGY_DIR . 'includes/class-pjgy-snapshots.php';
 require_once PJGY_DIR . 'includes/class-pjgy-widget.php';
@@ -53,5 +55,6 @@ add_action(
 		PJGY_Admin::init();
 		PJGY_Widget::init();
 		PJGY_Snapshots::init();
+		PJGY_History::init();
 	}
 );

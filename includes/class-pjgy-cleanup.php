@@ -25,7 +25,7 @@ final class PJGY_Cleanup {
 	 * is deleted if saving fails.
 	 *
 	 * @param string[] $requested Table names chosen by the user.
-	 * @return array|WP_Error { deleted:string[], skipped:string[], snapshot:string }
+	 * @return array|WP_Error { deleted:string[], skipped:string[], snapshot:string, bytes:int }
 	 */
 	public static function delete_tables( array $requested ) {
 		global $wpdb;
@@ -84,7 +84,13 @@ final class PJGY_Cleanup {
 		}
 		$snapshot_id = $snapshot;
 
+		$sizes = array();
+		foreach ( PJGY_Scanner::all_tables() as $info ) {
+			$sizes[ $info['name'] ] = (int) $info['bytes'];
+		}
+
 		$deleted = array();
+		$bytes   = 0;
 		foreach ( $to_delete as $table ) {
 			$now = PJGY_Snapshots::checksums( array( $table ) );
 			if ( null === $now || $now[ $table ] !== $checksums[ $table ] ) {
@@ -97,6 +103,7 @@ final class PJGY_Cleanup {
 				$skipped[] = $table;
 			} else {
 				$deleted[] = $table;
+				$bytes    += isset( $sizes[ $table ] ) ? $sizes[ $table ] : 0;
 			}
 		}
 
@@ -109,12 +116,30 @@ final class PJGY_Cleanup {
 		 * @param string $detail  Human readable detail.
 		 * @param array  $context Extra data.
 		 */
-		do_action( 'pjgy_event', 'tables_deleted', implode( ', ', $deleted ), array( 'snapshot' => $snapshot_id ) );
+		do_action(
+			'pjgy_event',
+			'tables_deleted',
+			implode( ', ', $deleted ),
+			array(
+				'snapshot' => $snapshot_id,
+				'items'    => count( $deleted ),
+				'bytes'    => $bytes,
+			)
+		);
+
+		// Hand-set ownership of deleted tables is no longer needed.
+		$ownership = PJGY_Scanner::ownership();
+		foreach ( $deleted as $table ) {
+			if ( isset( $ownership[ $table ] ) ) {
+				PJGY_Scanner::set_ownership( $table, '' );
+			}
+		}
 
 		return array(
 			'deleted'  => $deleted,
 			'skipped'  => $skipped,
 			'snapshot' => $snapshot_id,
+			'bytes'    => $bytes,
 		);
 	}
 }

@@ -14,11 +14,22 @@ final class PJGY_Scanner {
 
 	const OPTION        = 'pjgy_last_scan';
 	const API_URL       = 'https://api.wordpress.org/plugins/info/1.2/';
+	const THEME_API_URL = 'https://api.wordpress.org/themes/info/1.2/';
+	const THEME_LOOKUP_CAP = 10; // New theme lookups per scan.
+
+	/** Plugins whose main file name differs from their WordPress.org slug. */
+	const WPORG_SLUGS = array(
+		'hello.php' => 'hello-dolly',
+	);
 	const IGNORE_OPTION = 'pjgy_ignored';
 	const RESUME_HOOK   = 'pjgy_resume_lookups';
 	const RESUME_MAX    = 20;     // Background passes per hour, a safety stop.
 	const LOOKUP_CAP    = 12;     // New WordPress.org lookups per scan, to keep a scan fast.
 	const CACHE_SECONDS = 604800; // 7 days.
+	const OWNERSHIP_OPTION = 'pjgy_ownership';
+	const KNOWN_OPTION     = 'pjgy_known_plugins';
+	const KNOWN_MAX        = 300;
+	const RECENT_WRITE     = 604800; // A table written to within 7 days may still be in use.
 
 	/** @var array[]|null Table list cached for the current request. */
 	private static $tables_cache = null;
@@ -70,6 +81,42 @@ final class PJGY_Scanner {
 		'woocommerce-subscriptions' => array( 'wcs' ),
 	);
 
+	/** Display names for the plugins in TABLE_ALIASES, used to name the likely owner of a leftover table. */
+	const KNOWN_NAMES = array(
+		'woocommerce'                    => 'WooCommerce',
+		'wordpress-seo'                  => 'Yoast SEO',
+		'elementor'                      => 'Elementor',
+		'wp-statistics'                  => 'WP Statistics',
+		'wp-super-cache'                 => 'WP Super Cache',
+		'litespeed-cache'                => 'LiteSpeed Cache',
+		'redirection'                    => 'Redirection',
+		'all-in-one-seo-pack'            => 'All in One SEO',
+		'updraftplus'                    => 'UpdraftPlus',
+		'really-simple-ssl'              => 'Really Simple Security',
+		'wordfence'                      => 'Wordfence',
+		'ninja-forms'                    => 'Ninja Forms',
+		'wp-mail-smtp'                   => 'WP Mail SMTP',
+		'the-events-calendar'            => 'The Events Calendar',
+		'learndash'                      => 'LearnDash',
+		'buddypress'                     => 'BuddyPress',
+		'bbpress'                        => 'bbPress',
+		'seo-by-rank-math'               => 'Rank Math SEO',
+		'google-analytics-for-wordpress' => 'MonsterInsights',
+		'amazon-s3-and-cloudfront'       => 'WP Offload Media',
+		'translatepress-multilingual'    => 'TranslatePress',
+		'forminator'                     => 'Forminator',
+		'wp-smushit'                     => 'Smush',
+		'unlimited-elements-for-elementor' => 'Unlimited Elements for Elementor',
+		'wpmu-dev-seo'                   => 'SmartCrawl',
+		'wp-defender'                    => 'Defender',
+		'wp-hummingbird'                 => 'Hummingbird',
+		'wpforms-lite'                   => 'WPForms',
+		'jetpack'                        => 'Jetpack',
+		'groups'                         => 'Groups',
+		'affiliate-wp'                   => 'AffiliateWP',
+		'woocommerce-subscriptions'      => 'WooCommerce Subscriptions',
+	);
+
 	/** Core table names (without prefix). */
 	const CORE_TABLES = array(
 		'commentmeta', 'comments', 'links', 'options', 'postmeta', 'posts', 'term_relationships',
@@ -106,6 +153,107 @@ final class PJGY_Scanner {
 	}
 
 	/**
+	 * Ownership the site owner set by hand for leftover tables.
+	 *
+	 * @return array table => { state: in_use|leftover, owner: string, time: int, user: int }
+	 */
+	public static function ownership() {
+		$all = get_option( self::OWNERSHIP_OPTION, array() );
+		return is_array( $all ) ? $all : array();
+	}
+
+	/**
+	 * Marks a table as in use, as a confirmed leftover, or back to automatic detection.
+	 *
+	 * @param string $table Table name.
+	 * @param string $state in_use|leftover|'' (automatic).
+	 * @param string $owner Plugin file, "other", or empty.
+	 */
+	public static function set_ownership( $table, $state, $owner = '' ) {
+		$all = self::ownership();
+		if ( '' === $state ) {
+			unset( $all[ $table ] );
+		} else {
+			$all[ $table ] = array(
+				'state' => 'in_use' === $state ? 'in_use' : 'leftover',
+				'owner' => (string) $owner,
+				'time'  => time(),
+				'user'  => get_current_user_id(),
+			);
+		}
+		update_option( self::OWNERSHIP_OPTION, $all, false );
+	}
+
+	/**
+	 * Readable name of the owner the site owner chose for a table.
+	 *
+	 * @param string $owner Plugin file or "other".
+	 * @return string
+	 */
+	public static function owner_label( $owner ) {
+		if ( 'other' === $owner || '' === $owner ) {
+			return __( 'Another application or custom code', 'persjay-graveyard' );
+		}
+		if ( ! function_exists( 'get_plugins' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		$plugins = get_plugins();
+		return isset( $plugins[ $owner ]['Name'] ) ? $plugins[ $owner ]['Name'] : $owner;
+	}
+
+	/**
+	 * Plugins seen on this site in earlier scans, including ones removed since.
+	 *
+	 * @return array slug => { name, tokens, seen, gone }
+	 */
+	public static function known_plugins() {
+		$known = get_option( self::KNOWN_OPTION, array() );
+		return is_array( $known ) ? $known : array();
+	}
+
+	/**
+	 * Remembers the installed plugins, so tables they leave behind can later be traced back to them.
+	 *
+	 * @param array $installed get_plugins() result.
+	 */
+	private static function remember_plugins( array $installed ) {
+		$known = self::known_plugins();
+		$now   = time();
+		$here  = array();
+
+		foreach ( $installed as $file => $data ) {
+			if ( defined( 'PJGY_FILE' ) && plugin_basename( PJGY_FILE ) === $file ) {
+				continue;
+			}
+			$slug          = self::slug_from_file( $file );
+			$here[ $slug ] = true;
+			$known[ $slug ] = array(
+				'name'   => wp_strip_all_tags( (string) $data['Name'] ),
+				'tokens' => self::tokens_for( $slug, $data ),
+				'seen'   => $now,
+				'gone'   => 0,
+			);
+		}
+		foreach ( $known as $slug => $entry ) {
+			if ( ! isset( $here[ $slug ] ) && empty( $entry['gone'] ) ) {
+				$known[ $slug ]['gone'] = $now;
+			}
+		}
+
+		if ( count( $known ) > self::KNOWN_MAX ) {
+			uasort(
+				$known,
+				static function ( $a, $b ) {
+					return (int) $b['seen'] <=> (int) $a['seen'];
+				}
+			);
+			$known = array_slice( $known, 0, self::KNOWN_MAX, true );
+		}
+
+		update_option( self::KNOWN_OPTION, $known, false );
+	}
+
+	/**
 	 * Registers the background pass that finishes WordPress.org lookups.
 	 */
 	public static function init() {
@@ -113,14 +261,138 @@ final class PJGY_Scanner {
 	}
 
 	/**
-	 * Background pass: continues a scan that stopped at the lookup cap.
+	 * Background pass: finishes the WordPress.org checks a scan could not fit in.
 	 */
 	public static function resume() {
 		$last = self::last();
-		if ( $last && empty( $last['pending'] ) ) {
+		if ( ! $last ) {
+			self::run();
 			return;
 		}
-		self::run();
+		if ( ! empty( $last['pending'] ) ) {
+			self::finish_pending();
+		}
+	}
+
+	/**
+	 * Lets the next background pass run even after the hourly safety stop was reached.
+	 */
+	public static function reset_resume_limit() {
+		delete_transient( 'pjgy_resume_passes' );
+	}
+
+	/**
+	 * Whether background checks stopped at the hourly safety limit.
+	 *
+	 * @return bool
+	 */
+	public static function resume_paused() {
+		return (int) get_transient( 'pjgy_resume_passes' ) >= self::RESUME_MAX && ! wp_next_scheduled( self::RESUME_HOOK );
+	}
+
+	/**
+	 * Checks the plugins that are still waiting for a WordPress.org lookup, without rescanning
+	 * everything else, and saves the updated scan.
+	 *
+	 * @return array|null The updated scan, or null before the first scan.
+	 */
+	public static function finish_pending() {
+		$before = self::last();
+		if ( ! $before ) {
+			return null;
+		}
+		if ( empty( $before['pending'] ) ) {
+			return $before;
+		}
+
+		// One pass at a time, whether it comes from cron or the progress check on screen.
+		if ( get_transient( 'pjgy_lookup_lock' ) ) {
+			return $before;
+		}
+		set_transient( 'pjgy_lookup_lock', 1, 60 );
+
+		if ( ! function_exists( 'get_plugins' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		$installed = get_plugins();
+		$scan      = $before;
+		$lookups   = 0;
+		$failed    = 0;
+
+		foreach ( $scan['plugins'] as $file => $entry ) {
+			if ( 'pending' !== $entry['status'] ) {
+				continue;
+			}
+			if ( ! isset( $installed[ $file ] ) ) {
+				unset( $scan['plugins'][ $file ] );
+				continue;
+			}
+			$data = $installed[ $file ];
+			$info = self::lookup( self::wporg_slug( $file ), $lookups, $failed );
+			if ( null !== $info ) {
+				$entry['note']               = '';
+				$scan['plugins'][ $file ] = self::apply_lookup( $entry, $info, $data['Name'], isset( $data['AuthorName'] ) ? $data['AuthorName'] : $data['Author'] );
+			}
+		}
+
+		$scan['pending']       = self::count_pending( $scan['plugins'] );
+		$scan['lookup_failed'] = $failed;
+		$scan['last_pass']     = time();
+		$scan['score']         = PJGY_Score::calculate( $scan );
+
+		update_option( self::OPTION, $scan, false );
+		delete_transient( 'pjgy_lookup_lock' );
+
+		self::schedule_resume( $scan['pending'] );
+
+		/** This action is documented in run(). */
+		do_action( 'pjgy_scan_completed', $scan, $before );
+
+		return $scan;
+	}
+
+	/**
+	 * Number of plugins still waiting for a WordPress.org check.
+	 *
+	 * @param array $plugins Plugin entries.
+	 * @return int
+	 */
+	private static function count_pending( array $plugins ) {
+		$pending = 0;
+		foreach ( $plugins as $plugin ) {
+			if ( 'pending' === $plugin['status'] ) {
+				++$pending;
+			}
+		}
+		return $pending;
+	}
+
+	/**
+	 * How far the WordPress.org checks of a scan have got.
+	 *
+	 * @param array $scan Scan.
+	 * @return array { total:int, done:int, pending:int, failed:int, percent:int }
+	 */
+	public static function progress( array $scan ) {
+		$total   = 0;
+		$pending = 0;
+		foreach ( $scan['plugins'] as $plugin ) {
+			if ( in_array( $plugin['status'], array( 'ignored' ), true ) ) {
+				continue;
+			}
+			++$total;
+			if ( 'pending' === $plugin['status'] ) {
+				++$pending;
+			}
+		}
+		$done = $total - $pending;
+		return array(
+			'total'   => $total,
+			'done'    => $done,
+			'pending' => $pending,
+			'failed'  => isset( $scan['lookup_failed'] ) ? (int) $scan['lookup_failed'] : 0,
+			'percent' => $total ? (int) floor( 100 * $done / $total ) : 100,
+		);
 	}
 
 	/**
@@ -150,23 +422,25 @@ final class PJGY_Scanner {
 
 		$previous = self::last();
 
-		$plugins = self::scan_plugins();
+		if ( ! function_exists( 'get_plugins' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		self::remember_plugins( get_plugins() );
+
+		$failed  = 0;
+		$plugins = self::scan_plugins( $failed );
 		$themes  = self::scan_themes();
 		$orphans = self::find_orphan_tables();
-
-		$pending = 0;
-		foreach ( $plugins as $plugin ) {
-			if ( 'pending' === $plugin['status'] ) {
-				++$pending;
-			}
-		}
+		$pending = self::count_pending( $plugins );
 
 		$scan = array(
-			'time'    => time(),
-			'plugins' => $plugins,
-			'themes'  => $themes,
-			'orphans' => $orphans,
-			'pending' => $pending,
+			'time'          => time(),
+			'plugins'       => $plugins,
+			'themes'        => $themes,
+			'orphans'       => $orphans,
+			'pending'       => $pending,
+			'lookup_failed' => $failed,
+			'autoload'      => self::autoload_size(),
 		);
 
 		$scan['score'] = PJGY_Score::calculate( $scan );
@@ -193,7 +467,36 @@ final class PJGY_Scanner {
 	 */
 	public static function last() {
 		$scan = get_option( self::OPTION );
-		return is_array( $scan ) && isset( $scan['time'] ) ? $scan : null;
+		if ( ! is_array( $scan ) || ! isset( $scan['time'] ) ) {
+			return null;
+		}
+		// Scans saved by earlier versions get the current score breakdown.
+		if ( ! isset( $scan['score']['groups'] ) ) {
+			$scan['score'] = PJGY_Score::calculate( $scan );
+		}
+		return $scan;
+	}
+
+	/**
+	 * Size and number of the options WordPress loads on every page.
+	 *
+	 * @return array { bytes:int, count:int }
+	 */
+	public static function autoload_size() {
+		global $wpdb;
+
+		$values = function_exists( 'wp_autoload_values_to_autoload' ) ? wp_autoload_values_to_autoload() : array( 'yes' );
+		$values = array_values( array_filter( array_map( 'strval', (array) $values ) ) );
+		if ( ! $values ) {
+			$values = array( 'yes' );
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(option_value)),0) AS b FROM {$wpdb->options} WHERE autoload IN (" . implode( ',', array_fill( 0, count( $values ), '%s' ) ) . ')', $values ), ARRAY_A );
+
+		return array(
+			'bytes' => $row ? (int) $row['b'] : 0,
+			'count' => $row ? (int) $row['n'] : 0,
+		);
 	}
 
 	/* ------------------------------------------------------------------ plugins */
@@ -201,9 +504,10 @@ final class PJGY_Scanner {
 	/**
 	 * Lists installed plugins with status and size.
 	 *
+	 * @param int $failed Set to the number of WordPress.org lookups that did not get an answer.
 	 * @return array[]
 	 */
-	private static function scan_plugins() {
+	private static function scan_plugins( &$failed = 0 ) {
 		if ( ! function_exists( 'get_plugins' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/plugin.php';
 		}
@@ -233,6 +537,10 @@ final class PJGY_Scanner {
 				'closed_date'    => '',
 				'closed_reason'  => '',
 				'note'           => '',
+				'author'         => wp_strip_all_tags( (string) ( isset( $data['AuthorName'] ) && '' !== $data['AuthorName'] ? $data['AuthorName'] : $data['Author'] ) ),
+				'match'          => '',
+				'requires'       => self::requires_from( $data ),
+				'required_by'    => array(),
 			);
 
 			if ( in_array( $file, $ignored, true ) ) {
@@ -245,7 +553,7 @@ final class PJGY_Scanner {
 				$entry['status'] = 'vendor';
 				$entry['note']   = __( 'Updates come from the vendor, not WordPress.org. Nothing to check here.', 'persjay-graveyard' );
 			} else {
-				$info = self::lookup( $slug, $lookups );
+				$info = self::lookup( self::wporg_slug( $file ), $lookups, $failed );
 				if ( null === $info ) {
 					$entry['status'] = 'pending';
 					$entry['note']   = __( 'Not checked yet. It finishes in the background, or scan again to continue.', 'persjay-graveyard' );
@@ -259,7 +567,95 @@ final class PJGY_Scanner {
 			$result[ $file ] = $entry;
 		}
 
-		return $result;
+		return self::link_dependencies( $result );
+	}
+
+	/**
+	 * Plugin slugs listed in a plugin's "Requires Plugins" header (WordPress 6.5 and later).
+	 *
+	 * @param array $data Plugin header data.
+	 * @return string[]
+	 */
+	public static function requires_from( array $data ) {
+		if ( empty( $data['RequiresPlugins'] ) ) {
+			return array();
+		}
+		$slugs = array_map( 'trim', explode( ',', strtolower( (string) $data['RequiresPlugins'] ) ) );
+		return array_values( array_unique( array_filter( $slugs, static function ( $slug ) {
+			return (bool) preg_match( '/^[a-z0-9-]+$/', $slug );
+		} ) ) );
+	}
+
+	/**
+	 * Fills in which installed plugins depend on each plugin, from declared dependencies,
+	 * and which leftover-looking tables two installed plugins both match by name.
+	 *
+	 * @param array $plugins Plugin entries keyed by file.
+	 * @return array
+	 */
+	private static function link_dependencies( array $plugins ) {
+		$by_slug = array();
+		foreach ( $plugins as $file => $plugin ) {
+			$by_slug[ $plugin['slug'] ] = $file;
+		}
+
+		foreach ( $plugins as $file => $plugin ) {
+			$plugins[ $file ]['requires_missing'] = array();
+			foreach ( $plugin['requires'] as $slug ) {
+				if ( isset( $by_slug[ $slug ] ) ) {
+					$plugins[ $by_slug[ $slug ] ]['required_by'][] = $file;
+				} else {
+					$plugins[ $file ]['requires_missing'][] = $slug;
+				}
+			}
+		}
+
+		// Undeclared sharing: a table that the name rules attribute to more than one installed plugin.
+		$table_owners = array();
+		foreach ( $plugins as $file => $plugin ) {
+			foreach ( $plugin['autopsy']['tables'] as $table ) {
+				$table_owners[ $table['name'] ][] = $file;
+			}
+		}
+		foreach ( $plugins as $file => $plugin ) {
+			$shared = array();
+			foreach ( $plugin['autopsy']['tables'] as $table ) {
+				foreach ( $table_owners[ $table['name'] ] as $other ) {
+					if ( $other !== $file ) {
+						$shared[ $table['name'] ][] = $other;
+					}
+				}
+			}
+			$plugins[ $file ]['autopsy']['shared'] = $shared;
+		}
+
+		return $plugins;
+	}
+
+	/**
+	 * Names of plugins, by file, for display.
+	 *
+	 * @param string[] $files Plugin files.
+	 * @param array    $plugins Plugin entries from a scan.
+	 * @return string[]
+	 */
+	public static function plugin_names( array $files, array $plugins ) {
+		$names = array();
+		foreach ( $files as $file ) {
+			$names[] = isset( $plugins[ $file ]['name'] ) ? $plugins[ $file ]['name'] : $file;
+		}
+		return $names;
+	}
+
+	/**
+	 * The slug a plugin is listed under on WordPress.org. Usually the folder name, but a few
+	 * plugins are listed under a different name than their file (see WPORG_SLUGS).
+	 *
+	 * @param string $file Plugin file relative to the plugins directory.
+	 * @return string
+	 */
+	public static function wporg_slug( $file ) {
+		return isset( self::WPORG_SLUGS[ $file ] ) ? self::WPORG_SLUGS[ $file ] : self::slug_from_file( $file );
 	}
 
 	/**
@@ -279,9 +675,10 @@ final class PJGY_Scanner {
 	 *
 	 * @param string $slug    Plugin slug.
 	 * @param int    $lookups Number of live lookups already made in this scan.
+	 * @param int    $failed  Incremented when WordPress.org does not answer.
 	 * @return array|null
 	 */
-	private static function lookup( $slug, &$lookups ) {
+	private static function lookup( $slug, &$lookups, &$failed = 0 ) {
 		$key    = 'pjgy_wporg3_' . md5( $slug );
 		$cached = get_transient( $key );
 
@@ -302,9 +699,10 @@ final class PJGY_Scanner {
 			),
 			self::API_URL
 		);
-		$response = wp_remote_get( $url, array( 'timeout' => 8 ) );
+		$response = wp_remote_get( $url, self::request_args() );
 
 		if ( is_wp_error( $response ) ) {
+			++$failed;
 			return null;
 		}
 
@@ -334,6 +732,7 @@ final class PJGY_Scanner {
 		}
 
 		if ( null === $info ) {
+			++$failed;
 			return null; // Unexpected response: do not cache, try again next scan.
 		}
 
@@ -359,15 +758,24 @@ final class PJGY_Scanner {
 			// A matching name is enough: plugins change owner, so the author alone must never disqualify them.
 			// A partly matching name needs the author to match too, which separates premium look-alikes.
 			$share = self::names_overlap( $name, $wporg_name );
-			$same  = self::names_compatible( $name, $wporg_name )
-				|| $share >= 1
-				|| ( $share >= 0.5 && '' !== trim( (string) $author ) && '' !== trim( (string) $wporg_author ) && self::authors_compatible( $author, $wporg_author ) );
+			if ( self::names_compatible( $name, $wporg_name ) ) {
+				$same           = true;
+				$entry['match'] = 'name';
+			} elseif ( $share >= 1 ) {
+				$same           = true;
+				$entry['match'] = 'words';
+			} elseif ( $share >= 0.5 && '' !== trim( (string) $author ) && '' !== trim( (string) $wporg_author ) && self::authors_compatible( $author, $wporg_author ) ) {
+				$same           = true;
+				$entry['match'] = 'words_author';
+			}
 		}
 
 		// A closure is a serious verdict: the full name must match (WordPress.org gives no author for closed plugins, so a premium look-alike is told apart by name alone).
 		if ( 'closed' === $info['state'] ) {
-			$same = self::names_compatible( $name, $wporg_name ) && self::authors_compatible( $author, $wporg_author );
+			$same           = self::names_compatible( $name, $wporg_name ) && self::authors_compatible( $author, $wporg_author );
+			$entry['match'] = $same ? 'name_author' : '';
 		}
+		$entry['wporg_name'] = $wporg_name;
 
 		if ( 'not_found' === $info['state'] ) {
 			$entry['status'] = 'vendor';
@@ -688,20 +1096,135 @@ final class PJGY_Scanner {
 		// Themes may have been removed or restored a moment ago; do not trust WordPress's cached list.
 		wp_clean_themes_cache( false );
 
-		$active = array( get_stylesheet(), get_template() );
-		$result = array();
+		$active  = array( get_stylesheet(), get_template() );
+		$result  = array();
+		$lookups = 0;
+		$years   = (int) apply_filters( 'pjgy_abandoned_years', 2 );
+		$limit   = strtotime( '-' . max( 1, $years ) . ' years' );
 
 		foreach ( wp_get_themes() as $stylesheet => $theme ) {
-			$result[ $stylesheet ] = array(
-				'slug'    => $stylesheet,
-				'name'    => $theme->get( 'Name' ),
-				'version' => $theme->get( 'Version' ),
-				'active'  => in_array( $stylesheet, $active, true ),
-				'size'    => self::path_size( $theme->get_stylesheet_directory() ),
+			$parent = $theme->parent();
+			$entry  = array(
+				'slug'         => $stylesheet,
+				'name'         => $theme->get( 'Name' ),
+				'version'      => $theme->get( 'Version' ),
+				'active'       => in_array( $stylesheet, $active, true ),
+				'size'         => self::path_size( $theme->get_stylesheet_directory() ),
+				'status'       => 'unverified',
+				'last_updated' => null,
+				'note'         => '',
+				'parent'       => $parent ? $parent->get_stylesheet() : '',
+				'parent_name'  => $parent ? $parent->get( 'Name' ) : '',
+				'wporg_name'   => '',
 			);
+
+			$update_uri = trim( (string) $theme->get( 'UpdateURI' ) );
+			if ( $parent ) {
+				$entry['status'] = 'child';
+				/* translators: %s: parent theme name */
+				$entry['note'] = sprintf( __( 'Child theme of %s. Updates come through the parent theme.', 'persjay-graveyard' ), $entry['parent_name'] );
+			} elseif ( '' !== $update_uri && ! preg_match( '#^https?://([a-z0-9-]+\.)*wordpress\.org(/|$)#i', $update_uri ) ) {
+				$entry['status'] = 'vendor';
+				$entry['note']   = __( 'Updates come from the vendor, not WordPress.org. Nothing to check here.', 'persjay-graveyard' );
+			} else {
+				$info = self::theme_lookup( $stylesheet, $lookups );
+				if ( null === $info ) {
+					$entry['note'] = __( 'Not checked yet. Scan again to finish checking themes.', 'persjay-graveyard' );
+				} elseif ( 'open' !== $info['state'] || ! self::names_compatible( $entry['name'], $info['name'] ) ) {
+					$entry['status'] = 'vendor';
+					$entry['note']   = 'open' === $info['state']
+						? __( 'Premium or custom theme. Its folder name matches a different WordPress.org theme, so that listing was ignored.', 'persjay-graveyard' )
+						: __( 'Premium or custom theme: it is not listed on WordPress.org, so there is nothing to check.', 'persjay-graveyard' );
+				} else {
+					$entry['wporg_name']   = $info['name'];
+					$entry['last_updated'] = $info['last_updated'];
+					$entry['status']       = ( $info['last_updated'] && $info['last_updated'] < $limit ) ? 'abandoned' : 'ok';
+				}
+			}
+
+			$result[ $stylesheet ] = $entry;
+		}
+
+		// A child theme shows its parent's maintenance status next to its own.
+		foreach ( $result as $slug => $entry ) {
+			if ( 'child' === $entry['status'] && isset( $result[ $entry['parent'] ] ) ) {
+				$result[ $slug ]['parent_status'] = $result[ $entry['parent'] ]['status'];
+			}
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Request settings for WordPress.org lookups. WordPress normally adds the site address to the
+	 * user agent of outgoing requests; a plain one is used instead, so only the folder name is sent.
+	 *
+	 * @return array
+	 */
+	private static function request_args() {
+		return array(
+			'timeout'    => 8,
+			'user-agent' => 'PersjayGraveyard/' . ( defined( 'PJGY_VERSION' ) ? PJGY_VERSION : '1' ),
+		);
+	}
+
+	/**
+	 * Fetches (or reads from cache) a theme's WordPress.org record. Returns null when a new
+	 * lookup was needed but the cap was reached or the request failed.
+	 *
+	 * @param string $slug    Theme folder name.
+	 * @param int    $lookups Live lookups already made in this scan.
+	 * @return array|null { state: open|not_found, name, last_updated }
+	 */
+	private static function theme_lookup( $slug, &$lookups ) {
+		$key    = 'pjgy_wporg_theme_' . md5( $slug );
+		$cached = get_transient( $key );
+		if ( is_array( $cached ) ) {
+			return $cached;
+		}
+		if ( $lookups >= self::THEME_LOOKUP_CAP ) {
+			return null;
+		}
+		++$lookups;
+
+		$url      = add_query_arg(
+			array(
+				'action'                    => 'theme_information',
+				'request[slug]'             => $slug,
+				'request[fields][sections]' => 0,
+			),
+			self::THEME_API_URL
+		);
+		$response = wp_remote_get( $url, self::request_args() );
+		if ( is_wp_error( $response ) ) {
+			return null;
+		}
+
+		$code = (int) wp_remote_retrieve_response_code( $response );
+		$body = json_decode( wp_remote_retrieve_body( $response ), true );
+		$body = is_array( $body ) ? $body : array();
+		$info = null;
+
+		if ( 200 === $code && isset( $body['slug'] ) ) {
+			$updated = isset( $body['last_updated'] ) ? strtotime( (string) $body['last_updated'] ) : false;
+			$info    = array(
+				'state'        => 'open',
+				'name'         => isset( $body['name'] ) ? (string) $body['name'] : '',
+				'last_updated' => $updated ? $updated : null,
+			);
+		} elseif ( 404 === $code || isset( $body['error'] ) ) {
+			$info = array(
+				'state'        => 'not_found',
+				'name'         => '',
+				'last_updated' => null,
+			);
+		}
+
+		if ( null === $info ) {
+			return null;
+		}
+		set_transient( $key, $info, (int) apply_filters( 'pjgy_cache_seconds', self::CACHE_SECONDS ) );
+		return $info;
 	}
 
 	/* ------------------------------------------------------------------ tables */
@@ -728,6 +1251,11 @@ final class PJGY_Scanner {
 		$others = self::other_install_prefixes( $names, $base );
 		$tables = array();
 
+		// Update_time is in the database server's time zone: measure the offset once.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$db_now = $wpdb->get_var( 'SELECT NOW()' );
+		$offset = $db_now ? strtotime( $db_now . ' UTC' ) - time() : 0;
+
 		foreach ( $rows as $row ) {
 			$name   = $row['Name'];
 			$suffix = substr( $name, strlen( $base ) );
@@ -751,6 +1279,8 @@ final class PJGY_Scanner {
 				'suffix' => $skip ? null : $suffix_lc,
 				'rows'   => isset( $row['Rows'] ) ? (int) $row['Rows'] : 0,
 				'bytes'  => (int) ( isset( $row['Data_length'] ) ? $row['Data_length'] : 0 ) + (int) ( isset( $row['Index_length'] ) ? $row['Index_length'] : 0 ),
+				// MySQL's last write time. Not every storage engine or server keeps it, so it may be null.
+				'updated' => ! empty( $row['Update_time'] ) ? strtotime( $row['Update_time'] . ' UTC' ) - $offset : null,
 			);
 		}
 
@@ -806,19 +1336,24 @@ final class PJGY_Scanner {
 		}
 
 		$claims = array();
+		$owners = array(); // token => installed plugin name, to say what a table resembles.
 		foreach ( get_plugins() as $file => $data ) {
 			foreach ( self::tokens_for( self::slug_from_file( $file ), $data ) as $token ) {
-				$claims[] = $token;
+				$claims[]           = $token;
+				$owners[ $token ] = wp_strip_all_tags( (string) $data['Name'] );
 			}
 		}
 		foreach ( get_mu_plugins() as $file => $data ) {
 			foreach ( self::tokens_for( self::slug_from_file( $file ), $data ) as $token ) {
-				$claims[] = $token;
+				$claims[]           = $token;
+				$owners[ $token ] = wp_strip_all_tags( (string) $data['Name'] );
 			}
 		}
 		// Themes can own tables too.
 		foreach ( wp_get_themes() as $stylesheet => $theme ) {
-			$claims[] = strtolower( str_replace( '-', '_', $stylesheet ) );
+			$token            = strtolower( str_replace( '-', '_', $stylesheet ) );
+			$claims[]         = $token;
+			$owners[ $token ] = wp_strip_all_tags( (string) $theme->get( 'Name' ) );
 		}
 
 		/**
@@ -828,8 +1363,27 @@ final class PJGY_Scanner {
 		 */
 		$claims = apply_filters( 'pjgy_table_claims', array_unique( $claims ) );
 
-		$orphans = array();
-		$ignored = self::ignored( 'table' );
+		$orphans   = array();
+		$ignored   = self::ignored( 'table' );
+		$ownership = self::ownership();
+		$installed = array();
+		foreach ( array_keys( get_plugins() ) as $file ) {
+			$installed[ self::slug_from_file( $file ) ] = true;
+		}
+
+		// Plugins this site used to have, newest removal first.
+		$former = array();
+		foreach ( self::known_plugins() as $slug => $entry ) {
+			if ( ! empty( $entry['gone'] ) && ! isset( $installed[ $slug ] ) ) {
+				$former[ $slug ] = $entry;
+			}
+		}
+		uasort(
+			$former,
+			static function ( $a, $b ) {
+				return (int) $b['gone'] <=> (int) $a['gone'];
+			}
+		);
 
 		// The start of each installed plugin's main file, to see which name prefixes it uses.
 		$sources = array();
@@ -842,6 +1396,11 @@ final class PJGY_Scanner {
 
 		foreach ( self::all_tables() as $table ) {
 			if ( null === $table['suffix'] || in_array( $table['name'], $ignored, true ) ) {
+				continue;
+			}
+
+			$mark = isset( $ownership[ $table['name'] ]['state'] ) ? $ownership[ $table['name'] ]['state'] : '';
+			if ( 'in_use' === $mark ) {
 				continue;
 			}
 
@@ -865,43 +1424,12 @@ final class PJGY_Scanner {
 					}
 				}
 			}
+			// A claimed table is never offered for deletion, even if it was marked as a leftover by hand.
 			if ( $claimed ) {
 				continue;
 			}
 
-			$segment = strtok( $table['suffix'], '_' );
-			$confidence = 'low';
-			$reason     = __( 'Generic name with no plugin-style prefix. It may belong to another application sharing this database.', 'persjay-graveyard' );
-
-			if ( false !== strpos( $table['suffix'], '_' ) && strlen( $segment ) >= 4 ) {
-				$confidence = 'medium';
-				$reason     = __( 'Plugin-style name, but no installed plugin matches it.', 'persjay-graveyard' );
-
-				$like = $wpdb->esc_like( $segment . '_' ) . '%';
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-				$found = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE %s", $like ) );
-				if ( $found > 0 ) {
-					$confidence = 'high';
-					$reason     = __( 'No installed plugin matches it, and options with the same name prefix are also left behind.', 'persjay-graveyard' );
-
-					// A name that merely resembles an installed plugin is never high confidence.
-					foreach ( $claims as $token ) {
-						if ( strlen( $token ) >= 4 && ( 0 === strpos( $token, $segment ) || 0 === strpos( $segment, $token ) ) ) {
-							$confidence = 'medium';
-							$reason     = __( 'Its name resembles an installed plugin, so it may still be in use. Check before deleting.', 'persjay-graveyard' );
-							break;
-						}
-					}
-				}
-			}
-
-			$orphans[] = array(
-				'name'       => $table['name'],
-				'rows'       => $table['rows'],
-				'bytes'      => $table['bytes'],
-				'confidence' => $confidence,
-				'reason'     => $reason,
-			);
+			$orphans[] = self::explain_table( $table, $claims, $owners, $former, isset( $ownership[ $table['name'] ] ) ? $ownership[ $table['name'] ] : null );
 		}
 
 		usort(
@@ -912,6 +1440,213 @@ final class PJGY_Scanner {
 		);
 
 		return $orphans;
+	}
+
+	/**
+	 * Works out how sure we are that an unclaimed table is a leftover, who probably made it,
+	 * what speaks for and against it, and what to do about it.
+	 *
+	 * @param array      $table  Entry from all_tables().
+	 * @param string[]   $claims Name tokens of installed plugins, must-use plugins and themes.
+	 * @param string[]   $owners token => installed plugin or theme name.
+	 * @param array      $former Plugins removed from this site, newest first.
+	 * @param array|null $mark   Ownership set by hand, if any.
+	 * @return array Orphan entry.
+	 */
+	private static function explain_table( array $table, array $claims, array $owners, array $former, $mark ) {
+		global $wpdb;
+
+		$suffix       = $table['suffix'];
+		$segment      = (string) strtok( $suffix, '_' );
+		$plugin_style = false !== strpos( $suffix, '_' ) && strlen( $segment ) >= 4;
+		$evidence     = array();
+		$owner        = '';
+		$owner_source = '';
+
+		$add = static function ( $tone, $text ) use ( &$evidence ) {
+			$evidence[] = array(
+				'tone' => $tone,
+				'text' => $text,
+			);
+		};
+
+		// A plugin this site used to have, whose names match the table.
+		$former_hit = null;
+		foreach ( $former as $entry ) {
+			foreach ( (array) $entry['tokens'] as $token ) {
+				if ( strlen( $token ) >= 2 && self::suffix_matches( $suffix, $token ) ) {
+					$former_hit = $entry;
+					break 2;
+				}
+			}
+		}
+
+		// A well-known plugin that uses this prefix and is not installed.
+		$known_hit = '';
+		foreach ( self::TABLE_ALIASES as $slug => $prefixes ) {
+			foreach ( $prefixes as $prefix ) {
+				if ( self::suffix_matches( $suffix, $prefix ) ) {
+					$known_hit = isset( self::KNOWN_NAMES[ $slug ] ) ? self::KNOWN_NAMES[ $slug ] : ucwords( str_replace( '-', ' ', $slug ) );
+					break 2;
+				}
+			}
+		}
+
+		// An installed plugin with a similar name: the table may still be in use.
+		$resembles = '';
+		foreach ( $claims as $token ) {
+			if ( '' !== $segment && strlen( $token ) >= 4 && ( 0 === strpos( $token, $segment ) || 0 === strpos( $segment, $token ) ) ) {
+				$resembles = isset( $owners[ $token ] ) ? $owners[ $token ] : $token;
+				break;
+			}
+		}
+
+		// Options left with the same prefix.
+		$opt_count  = 0;
+		$opt_sample = array();
+		if ( $plugin_style ) {
+			$like = $wpdb->esc_like( $segment . '_' ) . '%';
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$opt_count = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE %s", $like ) );
+			if ( $opt_count ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+				$opt_sample = (array) $wpdb->get_col( $wpdb->prepare( "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s ORDER BY option_name LIMIT 2", $like ) );
+			}
+		}
+
+		// Empty for real? The row count in table statistics is only an estimate.
+		$empty = false;
+		if ( 0 === (int) $table['rows'] ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$empty = null === $wpdb->get_var( $wpdb->prepare( 'SELECT 1 FROM %i LIMIT 1', $table['name'] ) );
+		}
+
+		$updated = isset( $table['updated'] ) ? $table['updated'] : null;
+		$recent  = $updated && ( time() - $updated ) < self::RECENT_WRITE;
+
+		// Confidence from the signs found.
+		$confidence = $plugin_style ? 'medium' : 'low';
+		if ( $former_hit || '' !== $known_hit ) {
+			$confidence = $plugin_style ? 'high' : 'medium';
+		} elseif ( $plugin_style && $opt_count > 0 ) {
+			$confidence = 'high';
+		}
+		if ( ( '' !== $resembles || $recent ) && 'high' === $confidence ) {
+			$confidence = 'medium';
+		}
+
+		// Evidence, strongest first.
+		if ( $former_hit ) {
+			$owner        = $former_hit['name'];
+			$owner_source = 'former';
+			$add(
+				'for',
+				sprintf(
+					/* translators: 1: plugin name, 2: date */
+					__( 'Its name matches %1$s, which was installed on this site until about %2$s.', 'persjay-graveyard' ),
+					$former_hit['name'],
+					wp_date( get_option( 'date_format' ), (int) $former_hit['gone'] )
+				)
+			);
+		}
+		if ( '' !== $known_hit ) {
+			if ( '' === $owner ) {
+				$owner        = $known_hit;
+				$owner_source = 'known';
+			}
+			/* translators: %s: plugin name */
+			$add( 'for', sprintf( __( 'This name prefix is used by %s, which is not installed.', 'persjay-graveyard' ), $known_hit ) );
+		}
+		/* translators: %s: name prefix, e.g. "abc_" */
+		$add( 'for', sprintf( __( 'No installed plugin, must-use plugin or theme uses the name “%s”.', 'persjay-graveyard' ), '' !== $segment && $plugin_style ? $segment . '_' : $suffix ) );
+		if ( $opt_count ) {
+			$add(
+				'for',
+				sprintf(
+					/* translators: 1: number of options, 2: prefix, 3: example option names */
+					_n( '%1$d option also starts with “%2$s” (%3$s).', '%1$d options also start with “%2$s” (for example %3$s).', $opt_count, 'persjay-graveyard' ),
+					$opt_count,
+					$segment . '_',
+					implode( ', ', $opt_sample )
+				)
+			);
+		} elseif ( $plugin_style && '' === $owner ) {
+			$add( 'against', __( 'No options share its name prefix, and no plugin it came from is known.', 'persjay-graveyard' ) );
+		}
+		if ( ! $plugin_style ) {
+			$add( 'against', __( 'The name has no plugin-style prefix. It may belong to another application sharing this database.', 'persjay-graveyard' ) );
+		}
+		if ( '' !== $resembles ) {
+			if ( '' === $owner ) {
+				$owner        = $resembles;
+				$owner_source = 'resembles';
+			}
+			/* translators: %s: installed plugin name */
+			$add( 'against', sprintf( __( 'Its name resembles %s, which is installed. It may still be in use.', 'persjay-graveyard' ), $resembles ) );
+		}
+		if ( $recent ) {
+			/* translators: %s: time, e.g. "2 hours" */
+			$add( 'against', sprintf( __( 'The database reports it was written to %s ago, so something may still use it.', 'persjay-graveyard' ), human_time_diff( $updated, time() ) ) );
+		} elseif ( $updated ) {
+			/* translators: %s: time, e.g. "8 months" */
+			$add( 'for', sprintf( __( 'Last written to %s ago.', 'persjay-graveyard' ), human_time_diff( $updated, time() ) ) );
+		}
+		if ( $empty ) {
+			$add( 'for', __( 'It is empty, so deleting it loses no data.', 'persjay-graveyard' ) );
+		}
+
+		$marked = is_array( $mark ) && 'leftover' === $mark['state'];
+		if ( $marked ) {
+			$confidence = 'high';
+			array_unshift(
+				$evidence,
+				array(
+					'tone' => 'for',
+					/* translators: %s: date */
+					'text' => sprintf( __( 'You confirmed it is a leftover on %s.', 'persjay-graveyard' ), wp_date( get_option( 'date_format' ), (int) $mark['time'] ) ),
+				)
+			);
+		}
+
+		// What the confidence means, and what to do.
+		$uncertainty = array(
+			'high'   => __( 'Strong signs that it is left over.', 'persjay-graveyard' ),
+			'medium' => __( 'Mixed signs. Check before deleting.', 'persjay-graveyard' ),
+			'low'    => __( 'Weak signs. It may belong to something outside WordPress.', 'persjay-graveyard' ),
+		);
+		if ( $marked ) {
+			$action = __( 'You confirmed it. Delete it; a snapshot is saved first.', 'persjay-graveyard' );
+		} elseif ( $recent ) {
+			$action = __( 'Leave it for now. It was written to recently. Find what writes to it, then mark it as in use or as a leftover.', 'persjay-graveyard' );
+		} elseif ( 'high' === $confidence ) {
+			$action = __( 'Safe to delete. A snapshot is saved first, so you can restore it.', 'persjay-graveyard' );
+		} elseif ( 'resembles' === $owner_source ) {
+			/* translators: %s: plugin name */
+			$action = sprintf( __( 'Check whether %s still uses it. If it does, mark it as in use.', 'persjay-graveyard' ), $resembles );
+		} elseif ( 'medium' === $confidence ) {
+			$action = __( 'Check where it came from before deleting, then mark it as a leftover or as in use.', 'persjay-graveyard' );
+		} else {
+			$action = __( 'Leave it unless you know what created it.', 'persjay-graveyard' );
+		}
+
+		return array(
+			'name'         => $table['name'],
+			'rows'         => $table['rows'],
+			'bytes'        => $table['bytes'],
+			'confidence'   => $confidence,
+			// Short summary, kept for the CLI, reports and older screens.
+			'reason'       => $uncertainty[ $confidence ],
+			'uncertainty'  => $uncertainty[ $confidence ],
+			'evidence'     => $evidence,
+			'owner'        => $owner,
+			'owner_source' => $owner_source,
+			'action'       => $action,
+			'marked'       => $marked,
+			'recent'       => (bool) $recent,
+			'empty'        => (bool) $empty,
+			'updated'      => $updated,
+			'prefix'       => $segment,
+		);
 	}
 
 	/* ------------------------------------------------------------------ helpers */

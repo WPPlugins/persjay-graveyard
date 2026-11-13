@@ -21,6 +21,10 @@ final class PJGY_Admin {
 		add_action( 'admin_post_pjgy_delete_tables', array( __CLASS__, 'handle_delete_tables' ) );
 		add_action( 'admin_post_pjgy_ignore', array( __CLASS__, 'handle_ignore' ) );
 		add_action( 'admin_post_pjgy_ignore_tables', array( __CLASS__, 'handle_ignore_tables' ) );
+		add_action( 'admin_post_pjgy_mark_tables', array( __CLASS__, 'handle_mark_tables' ) );
+		add_action( 'admin_post_pjgy_unmark_table', array( __CLASS__, 'handle_unmark_table' ) );
+		add_action( 'admin_post_pjgy_retry_lookups', array( __CLASS__, 'handle_retry_lookups' ) );
+		add_action( 'wp_ajax_pjgy_progress', array( __CLASS__, 'ajax_progress' ) );
 		add_filter( 'plugin_action_links_' . plugin_basename( PJGY_FILE ), array( __CLASS__, 'action_links' ) );
 	}
 
@@ -79,7 +83,12 @@ final class PJGY_Admin {
 			'pjgy-admin',
 			'pjgyAdmin',
 			array(
-				'confirm' => __( 'Delete the selected tables? A snapshot must be saved first and will be available in Snapshots for recovery.', 'persjay-graveyard' ),
+				'confirm'  => __( 'Delete the selected tables? A snapshot must be saved first and will be available in Snapshots for recovery.', 'persjay-graveyard' ),
+				'ajaxUrl'  => admin_url( 'admin-ajax.php' ),
+				'nonce'    => wp_create_nonce( 'pjgy_progress' ),
+				/* translators: 1: plugins checked, 2: plugins in total */
+				'progress' => __( 'Checked %1$d of %2$d plugins against WordPress.org.', 'persjay-graveyard' ),
+				'done'     => __( 'All plugins are checked. Updating the results…', 'persjay-graveyard' ),
 			)
 		);
 	}
@@ -192,6 +201,43 @@ final class PJGY_Admin {
 	 */
 	private static function state_badge( $label, $on ) {
 		return '<span class="pjgy-state ' . ( $on ? 'pjgy-state-on' : 'pjgy-state-off' ) . '">' . esc_html( $label ) . '</span>';
+	}
+
+	/**
+	 * Short introduction at the top of a tab: one lead sentence, with the details folded away.
+	 *
+	 * @param string   $lead One sentence that says what the tab shows.
+	 * @param string[] $more Details shown under "How this works".
+	 */
+	public static function intro( $lead, array $more = array() ) {
+		echo '<div class="pjgy-intro"><p class="pjgy-lead">' . esc_html( $lead ) . '</p>';
+		$more = array_filter( $more );
+		if ( $more ) {
+			echo '<details class="pjgy-more"><summary>' . esc_html__( 'How this works', 'persjay-graveyard' ) . '</summary><ul>';
+			foreach ( $more as $line ) {
+				echo '<li>' . esc_html( $line ) . '</li>';
+			}
+			echo '</ul></details>';
+		}
+		echo '</div>';
+	}
+
+	/**
+	 * A row of small label / value facts, e.g. storage, space used, retention.
+	 *
+	 * @param array[] $facts Each: label, value, optional url + link (link text), optional tone (warn).
+	 */
+	public static function facts( array $facts ) {
+		echo '<dl class="pjgy-facts">';
+		foreach ( $facts as $fact ) {
+			$tone = isset( $fact['tone'] ) ? ' pjgy-fact-' . $fact['tone'] : '';
+			echo '<div class="pjgy-fact' . esc_attr( $tone ) . '"><dt>' . esc_html( $fact['label'] ) . '</dt><dd>' . esc_html( $fact['value'] );
+			if ( ! empty( $fact['url'] ) ) {
+				echo ' <a href="' . esc_url( $fact['url'] ) . '">' . esc_html( $fact['link'] ) . '</a>';
+			}
+			echo '</dd></div>';
+		}
+		echo '</dl>';
 	}
 
 	/**
@@ -330,9 +376,10 @@ final class PJGY_Admin {
 			self::flash( 'error', $result->get_error_message() );
 		} else {
 			$msg = sprintf(
-				/* translators: %d: number of tables */
-				_n( 'Deleted %d table.', 'Deleted %d tables.', count( $result['deleted'] ), 'persjay-graveyard' ),
-				count( $result['deleted'] )
+				/* translators: 1: number of tables, 2: size */
+				_n( 'Deleted %1$d table (%2$s).', 'Deleted %1$d tables (%2$s).', count( $result['deleted'] ), 'persjay-graveyard' ),
+				count( $result['deleted'] ),
+				size_format( isset( $result['bytes'] ) ? $result['bytes'] : 0 )
 			);
 			if ( $result['snapshot'] ) {
 				$msg .= ' ' . __( 'A snapshot was saved first, so you can restore them.', 'persjay-graveyard' );
@@ -421,6 +468,124 @@ final class PJGY_Admin {
 	}
 
 	/**
+	 * Saves the ownership chosen for leftover tables on the Orphaned tables tab.
+	 */
+	public static function handle_mark_tables() {
+		check_admin_referer( 'pjgy_mark_tables', 'pjgy_mark_nonce' );
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You are not allowed to do this.', 'persjay-graveyard' ), 403 );
+		}
+
+		$posted = isset( $_POST['pjgy_owner'] ) && is_array( $_POST['pjgy_owner'] )
+			? array_map( 'sanitize_text_field', wp_unslash( $_POST['pjgy_owner'] ) )
+			: array();
+
+		$known = array();
+		$scan  = PJGY_Scanner::last();
+		foreach ( $scan && isset( $scan['orphans'] ) ? $scan['orphans'] : array() as $orphan ) {
+			$known[ $orphan['name'] ] = ! empty( $orphan['marked'] ) ? 'leftover' : '';
+		}
+		$plugins = get_plugins();
+
+		$changed = 0;
+		foreach ( $posted as $table => $value ) {
+			$table = (string) $table;
+			if ( ! isset( $known[ $table ] ) ) {
+				continue;
+			}
+			if ( '' === $value || 'leftover' === $value ) {
+				if ( $known[ $table ] !== $value ) {
+					PJGY_Scanner::set_ownership( $table, $value );
+					++$changed;
+				}
+			} elseif ( 0 === strpos( $value, 'in_use:' ) ) {
+				$owner = substr( $value, 7 );
+				if ( 'other' === $owner || isset( $plugins[ $owner ] ) ) {
+					PJGY_Scanner::set_ownership( $table, 'in_use', $owner );
+					++$changed;
+				}
+			}
+		}
+
+		if ( $changed ) {
+			PJGY_Scanner::run();
+			/* translators: %d: number of tables */
+			self::flash( 'success', sprintf( _n( 'Saved ownership for %d table.', 'Saved ownership for %d tables.', $changed, 'persjay-graveyard' ), $changed ) );
+		} else {
+			self::flash( 'success', __( 'Nothing changed.', 'persjay-graveyard' ) );
+		}
+
+		wp_safe_redirect( self::page_url( 'tables' ) );
+		exit;
+	}
+
+	/**
+	 * Hands a table marked as in use back to automatic detection.
+	 */
+	public static function handle_unmark_table() {
+		check_admin_referer( 'pjgy_unmark_table' );
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You are not allowed to do this.', 'persjay-graveyard' ), 403 );
+		}
+
+		$table = isset( $_POST['table'] ) ? sanitize_text_field( wp_unslash( $_POST['table'] ) ) : '';
+		if ( isset( PJGY_Scanner::ownership()[ $table ] ) ) {
+			PJGY_Scanner::set_ownership( $table, '' );
+			PJGY_Scanner::run();
+			self::flash( 'success', __( 'The table is checked automatically again.', 'persjay-graveyard' ) );
+		}
+
+		wp_safe_redirect( self::page_url( 'tables' ) );
+		exit;
+	}
+
+	/**
+	 * Retries the WordPress.org checks that are still pending, now.
+	 */
+	public static function handle_retry_lookups() {
+		check_admin_referer( 'pjgy_retry_lookups' );
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You are not allowed to do this.', 'persjay-graveyard' ), 403 );
+		}
+
+		PJGY_Scanner::reset_resume_limit();
+		delete_transient( 'pjgy_lookup_lock' );
+		$scan = PJGY_Scanner::finish_pending();
+
+		if ( $scan && $scan['pending'] > 0 ) {
+			/* translators: %d: number of plugins */
+			self::flash( 'success', sprintf( _n( 'Checked another batch. %d plugin is still waiting; checks continue in the background.', 'Checked another batch. %d plugins are still waiting; checks continue in the background.', $scan['pending'], 'persjay-graveyard' ), $scan['pending'] ) );
+		} else {
+			self::flash( 'success', __( 'All plugins are checked.', 'persjay-graveyard' ) );
+		}
+
+		wp_safe_redirect( self::page_url( isset( $_POST['pjgy_tab'] ) ? sanitize_key( wp_unslash( $_POST['pjgy_tab'] ) ) : '' ) );
+		exit;
+	}
+
+	/**
+	 * Progress of the WordPress.org checks, for the progress bar. Each call also runs one
+	 * batch of pending checks, so progress continues while the screen is open.
+	 */
+	public static function ajax_progress() {
+		check_ajax_referer( 'pjgy_progress', 'nonce' );
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( null, 403 );
+		}
+
+		$scan = PJGY_Scanner::finish_pending();
+		if ( ! $scan ) {
+			wp_send_json_error();
+		}
+
+		wp_send_json_success( PJGY_Scanner::progress( $scan ) + array( 'score' => (int) $scan['score']['score'] ) );
+	}
+
+	/**
 	 * Stores a one-time message for the next page load.
 	 *
 	 * @param string $type    success|error.
@@ -454,6 +619,9 @@ final class PJGY_Admin {
 
 		if ( ! isset( $tabs['snapshots'] ) ) {
 			$tabs['snapshots'] = __( 'Snapshots', 'persjay-graveyard' );
+		}
+		if ( ! isset( $tabs['history'] ) ) {
+			$tabs['history'] = __( 'History (Pro)', 'persjay-graveyard' );
 		}
 		if ( ! isset( $tabs['schedule'] ) ) {
 			$tabs['schedule'] = __( 'Schedule (Pro)', 'persjay-graveyard' );
@@ -490,7 +658,17 @@ final class PJGY_Admin {
 			self::scan_button( __( 'Scan again', 'persjay-graveyard' ), 'overview' === $tab ? '' : $tab );
 		}
 		$actions = ob_get_clean();
-		self::hero( $scan, $actions );
+		$note    = '';
+		if ( $scan && $scan['pending'] > 0 ) {
+			$progress = PJGY_Scanner::progress( $scan );
+			$note     = sprintf(
+				/* translators: 1: plugins checked, 2: plugins in total */
+				__( 'Partial results: %1$d of %2$d plugins checked. The score may still change.', 'persjay-graveyard' ),
+				$progress['done'],
+				$progress['total']
+			);
+		}
+		self::hero( $scan, $actions, '', $note );
 
 		self::print_flash();
 
@@ -520,6 +698,11 @@ final class PJGY_Admin {
 			self::render_locked(
 				__( 'Scheduled scans are a Pro feature', 'persjay-graveyard' ),
 				__( 'Pro scans your site on a daily, weekly or monthly schedule and emails you a short digest, so problems find you instead of the other way round.', 'persjay-graveyard' )
+			);
+		} elseif ( 'history' === $tab && ! has_action( 'pjgy_render_tab_history' ) ) {
+			self::render_locked(
+				__( 'History and cleanup results are a Pro feature', 'persjay-graveyard' ),
+				__( 'Pro keeps a record of every scan: the score over time, what changed between scans, and what each cleanup removed, measured in items, storage and autoloaded data.', 'persjay-graveyard' )
 			);
 		} elseif ( has_action( 'pjgy_render_tab_' . $tab ) && ! in_array( $tab, array( 'overview', 'plugins', 'themes', 'tables' ), true ) ) {
 			do_action( 'pjgy_render_tab_' . $tab, $scan );
@@ -596,7 +779,7 @@ final class PJGY_Admin {
 		}
 		echo '<h2>' . esc_html__( 'Find out what your site is carrying', 'persjay-graveyard' ) . '</h2>';
 		echo '<p>' . esc_html__( 'The scan lists inactive and abandoned plugins, unused themes and database tables left behind by plugins you removed. It only reads; nothing is changed.', 'persjay-graveyard' ) . '</p>';
-		echo '<p class="description">' . esc_html__( 'To check plugin status, plugin folder names (nothing else) are sent to the WordPress.org plugin API. Results are cached for 7 days.', 'persjay-graveyard' ) . '</p>';
+		echo '<p class="description">' . esc_html__( 'To check their status, plugin and theme folder names (nothing else) are sent to the WordPress.org plugin and theme APIs. Results are cached for 7 days.', 'persjay-graveyard' ) . '</p>';
 		self::scan_button( __( 'Run first scan', 'persjay-graveyard' ), 'overview' === $tab ? '' : $tab );
 		echo '</div>';
 	}
@@ -635,28 +818,108 @@ final class PJGY_Admin {
 		self::stat( (string) $inactive, __( 'Inactive plugins', 'persjay-graveyard' ), sprintf( /* translators: %d: number of plugins */ __( 'of %d installed', 'persjay-graveyard' ), count( $scan['plugins'] ) ), $inactive > 0 ? 'warn' : 'good' );
 		self::stat( (string) count( $scan['orphans'] ), __( 'Leftover tables', 'persjay-graveyard' ), __( 'from removed plugins', 'persjay-graveyard' ), count( $scan['orphans'] ) > 0 ? 'warn' : 'good' );
 		self::stat( $reclaim > 0 ? size_format( $reclaim ) : '0 B', __( 'Could be freed', 'persjay-graveyard' ), __( 'plugins, themes and tables', 'persjay-graveyard' ), 'plain' );
+		if ( isset( $scan['autoload']['bytes'] ) ) {
+			self::stat(
+				size_format( $scan['autoload']['bytes'], 1 ),
+				__( 'Autoloaded options', 'persjay-graveyard' ),
+				/* translators: %d: number of options */
+				sprintf( _n( '%d option loaded on every page', '%d options loaded on every page', $scan['autoload']['count'], 'persjay-graveyard' ), $scan['autoload']['count'] ),
+				// WordPress Site Health flags more than 800 KB.
+				$scan['autoload']['bytes'] > 800 * KB_IN_BYTES ? 'warn' : 'plain'
+			);
+		}
 		echo '</div>';
+
+		if ( $scan['pending'] > 0 ) {
+			self::render_progress( $scan, '' );
+		}
+
+		self::render_breakdown( $scan );
+
+		PJGY_History::render_since_last();
+	}
+
+	/**
+	 * "What needs attention": every deduction, grouped into maintenance and clutter, with its rule.
+	 *
+	 * @param array $scan Scan result.
+	 */
+	private static function render_breakdown( array $scan ) {
+		$score  = $scan['score'];
+		$groups = isset( $score['groups'] ) ? $score['groups'] : array( 'maintenance' => 0, 'clutter' => 0 );
 
 		echo '<div class="pjgy-card">';
 		echo '<h2>' . esc_html__( 'What needs attention', 'persjay-graveyard' ) . '</h2>';
+
+		echo '<div class="pjgy-groups">';
+		$group_text = array(
+			'maintenance' => array( __( 'Maintenance', 'persjay-graveyard' ), __( 'Closed or abandoned plugins: a security and support risk.', 'persjay-graveyard' ) ),
+			'clutter'     => array( __( 'Clutter', 'persjay-graveyard' ), __( 'Inactive plugins, extra themes and leftover tables: storage and backup weight.', 'persjay-graveyard' ) ),
+		);
+		foreach ( $group_text as $key => $text ) {
+			$points = (int) $groups[ $key ];
+			echo '<div class="pjgy-group pjgy-group-' . esc_attr( $points ? 'hit' : 'clear' ) . '">';
+			echo '<div class="pjgy-group-head"><strong>' . esc_html( $text[0] ) . '</strong> <span class="pjgy-points">' . esc_html( $points ? '−' . $points : '0' ) . '</span></div>';
+			echo '<div class="pjgy-group-text">' . esc_html( $text[1] ) . '</div></div>';
+		}
+		echo '</div>';
+
 		if ( empty( $score['issues'] ) ) {
 			echo '<p class="pjgy-tidy">' . esc_html__( 'Nothing to bury. Your site is tidy.', 'persjay-graveyard' ) . '</p>';
 		} else {
 			echo '<ul class="pjgy-issues">';
 			foreach ( $score['issues'] as $issue ) {
-				echo '<li class="pjgy-' . esc_attr( $issue['level'] ) . '">' . esc_html( $issue['text'] ) . '</li>';
+				echo '<li class="pjgy-' . esc_attr( $issue['level'] ) . '"><span class="pjgy-issue-text">' . esc_html( $issue['text'] ) . '</span>';
+				if ( isset( $issue['points'] ) ) {
+					echo ' <span class="pjgy-points">−' . esc_html( (string) $issue['points'] ) . '</span>';
+					$rule = PJGY_Score::rule_text( $issue );
+					if ( ! empty( $issue['capped'] ) ) {
+						$rule .= ' ' . __( 'The maximum applies here.', 'persjay-graveyard' );
+					}
+					echo '<br><small class="description">' . esc_html( $rule ) . '</small>';
+				}
+				echo '</li>';
 			}
 			echo '</ul>';
 		}
-		if ( $scan['pending'] > 0 ) {
+
+		if ( ! empty( $score['uncounted'] ) ) {
 			echo '<p class="description">' . esc_html(
 				sprintf(
-					/* translators: %d: number of plugins */
-					_n( '%d plugin has not been checked against WordPress.org yet. It finishes automatically in the background.', '%d plugins have not been checked against WordPress.org yet. They finish automatically in the background.', $scan['pending'], 'persjay-graveyard' ),
-					$scan['pending']
+					/* translators: %d: number of tables */
+					_n( '%d table with only weak signs of being left over is listed but costs no points.', '%d tables with only weak signs of being left over are listed but cost no points.', $score['uncounted'], 'persjay-graveyard' ),
+					$score['uncounted']
 				)
 			) . '</p>';
 		}
+		/* translators: 1: maintenance points, 2: clutter points, 3: score */
+		echo '<p class="description">' . esc_html( sprintf( __( 'How it adds up: 100 − %1$d maintenance − %2$d clutter = %3$d.', 'persjay-graveyard' ), $groups['maintenance'], $groups['clutter'], $score['score'] ) ) . '</p>';
+		echo '</div>';
+	}
+
+	/**
+	 * Progress of the WordPress.org checks, with a retry button. Updates itself while open.
+	 *
+	 * @param array  $scan Scan result.
+	 * @param string $tab  Tab to return to after a retry.
+	 */
+	private static function render_progress( array $scan, $tab ) {
+		$p = PJGY_Scanner::progress( $scan );
+
+		echo '<div class="pjgy-card pjgy-progress" id="pjgy-progress" data-pending="' . esc_attr( (string) $p['pending'] ) . '">';
+		echo '<h2>' . esc_html__( 'Checks in progress', 'persjay-graveyard' ) . '</h2>';
+		echo '<div class="pjgy-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' . esc_attr( (string) $p['percent'] ) . '"><span style="width:' . esc_attr( (string) $p['percent'] ) . '%"></span></div>';
+		/* translators: 1: plugins checked, 2: plugins in total */
+		echo '<p class="pjgy-progress-text">' . esc_html( sprintf( __( 'Checked %1$d of %2$d plugins against WordPress.org.', 'persjay-graveyard' ), $p['done'], $p['total'] ) ) . '</p>';
+		echo '<p class="description">' . esc_html__( 'Results below are partial: plugins that are not checked yet show as “Not checked yet” and do not affect the score. Checks continue in the background, and faster while this screen is open.', 'persjay-graveyard' ) . '</p>';
+		if ( $p['failed'] > 0 ) {
+			/* translators: %d: number of plugins */
+			echo '<p class="description">' . esc_html( sprintf( _n( 'WordPress.org did not answer for %d plugin in the last batch. It is retried automatically.', 'WordPress.org did not answer for %d plugins in the last batch. They are retried automatically.', $p['failed'], 'persjay-graveyard' ), $p['failed'] ) ) . '</p>';
+		}
+		if ( PJGY_Scanner::resume_paused() ) {
+			echo '<p class="description">' . esc_html__( 'Background checks paused after reaching their hourly limit.', 'persjay-graveyard' ) . '</p>';
+		}
+		self::button_form( 'pjgy_retry_lookups', array( 'pjgy_tab' => $tab ), __( 'Check the next batch now', 'persjay-graveyard' ), 'button' );
 		echo '</div>';
 	}
 
@@ -696,7 +959,20 @@ final class PJGY_Admin {
 			'pending'    => __( 'Not checked yet', 'persjay-graveyard' ),
 		);
 
-		echo '<p class="description">' . esc_html__( 'Abandoned means no update on WordPress.org for 2 years or more. It is a signal, not a verdict: some small plugins are simply finished.', 'persjay-graveyard' ) . '</p>';
+		self::intro(
+			__( 'Every installed plugin, worst first. Open “Why?” on a row to see the evidence and how sure the status is.', 'persjay-graveyard' ),
+			array(
+				__( 'Closed means WordPress.org closed the plugin. It gets no more updates, including security fixes.', 'persjay-graveyard' ),
+				__( 'Abandoned means no update on WordPress.org for 2 years or more. It is a signal, not a verdict: some small plugins are simply finished.', 'persjay-graveyard' ),
+				__( 'Premium and custom plugins are not listed on WordPress.org, so they are not checked.', 'persjay-graveyard' ),
+				__( 'Only plugin and theme folder names are sent to the WordPress.org APIs, not your site address. Answers are kept for 7 days.', 'persjay-graveyard' ),
+				__( 'Leftovers are matched by name, so some items may belong to a plugin with a similar name.', 'persjay-graveyard' ),
+			)
+		);
+
+		if ( $scan['pending'] > 0 ) {
+			self::render_progress( $scan, 'plugins' );
+		}
 
 		echo '<table class="widefat striped pjgy-table"><thead><tr>';
 		foreach ( array( __( 'Plugin', 'persjay-graveyard' ), __( 'Status', 'persjay-graveyard' ), __( 'State', 'persjay-graveyard' ), __( 'Last update', 'persjay-graveyard' ), __( 'Size', 'persjay-graveyard' ), __( 'Leftovers (autopsy)', 'persjay-graveyard' ), __( 'Actions', 'persjay-graveyard' ) ) as $head ) {
@@ -707,14 +983,28 @@ final class PJGY_Admin {
 		foreach ( $plugins as $plugin ) {
 			echo '<tr>';
 
-			echo '<td><strong>' . esc_html( $plugin['name'] ) . '</strong><br><span class="description">' . esc_html( $plugin['version'] ) . '</span></td>';
-
-			echo '<td><span class="pjgy-badge pjgy-badge-' . esc_attr( $plugin['status'] ) . '">' . esc_html( $labels[ $plugin['status'] ] ) . '</span>';
-			if ( 'closed' === $plugin['status'] && ( $plugin['closed_date'] || $plugin['closed_reason'] ) ) {
-				echo '<br><span class="description">' . esc_html( trim( $plugin['closed_date'] . ' ' . $plugin['closed_reason'] ) ) . '</span>';
+			echo '<td><strong>' . esc_html( $plugin['name'] ) . '</strong><br><span class="description">' . esc_html( $plugin['version'] ) . '</span>';
+			if ( ! empty( $plugin['required_by'] ) ) {
+				/* translators: %s: plugin names */
+				echo '<br><span class="pjgy-dep">' . esc_html( sprintf( __( 'Required by %s', 'persjay-graveyard' ), implode( ', ', PJGY_Scanner::plugin_names( $plugin['required_by'], $scan['plugins'] ) ) ) ) . '</span>';
 			}
-			if ( $plugin['note'] ) {
+			echo '</td>';
+
+			$explain = PJGY_Explain::plugin( $plugin, $scan['plugins'] );
+			echo '<td><span class="pjgy-badge pjgy-badge-' . esc_attr( $plugin['status'] ) . '">' . esc_html( $labels[ $plugin['status'] ] ) . '</span>';
+			if ( $plugin['note'] && ! in_array( $plugin['status'], array( 'vendor', 'ignored' ), true ) ) {
 				echo '<br><span class="description">' . esc_html( $plugin['note'] ) . '</span>';
+			}
+			if ( '' !== $explain['action'] ) {
+				echo '<div class="pjgy-next' . ( $explain['urgent'] ? ' pjgy-next-urgent' : '' ) . '"><strong>' . esc_html__( 'Next step:', 'persjay-graveyard' ) . '</strong> ' . esc_html( $explain['action'] ) . '</div>';
+			}
+			if ( $explain['evidence'] || '' !== $explain['certainty'] ) {
+				echo '<details class="pjgy-why"><summary>' . esc_html__( 'Why?', 'persjay-graveyard' ) . '</summary>';
+				PJGY_Explain::print_evidence( $explain['evidence'] );
+				if ( '' !== $explain['certainty'] ) {
+					echo '<p><strong>' . esc_html__( 'How sure:', 'persjay-graveyard' ) . '</strong> ' . esc_html( $explain['certainty'] ) . '</p>';
+				}
+				echo '</details>';
 			}
 			echo '</td>';
 
@@ -725,7 +1015,7 @@ final class PJGY_Admin {
 			echo '<td>' . esc_html( size_format( $plugin['size'] ) ) . '</td>';
 
 			echo '<td>';
-			self::print_autopsy( $plugin['autopsy'] );
+			self::print_autopsy( $plugin['autopsy'], $scan['plugins'] );
 			echo '</td>';
 
 			echo '<td>';
@@ -735,12 +1025,18 @@ final class PJGY_Admin {
 			 * @param string $html   Existing HTML.
 			 * @param array  $plugin Plugin entry from the scan.
 			 */
-			$actions = (string) apply_filters( 'pjgy_plugin_actions', '', $plugin );
+			$actions  = (string) apply_filters( 'pjgy_plugin_actions', '', $plugin );
+			$has_data = $plugin['autopsy']['options'] || $plugin['autopsy']['transients'] || $plugin['autopsy']['cron'];
 			if ( '' !== $actions ) {
 				echo wp_kses( $actions, self::allowed_action_html() );
-			} elseif ( ! has_filter( 'pjgy_plugin_actions' ) && ! $plugin['active'] && ( $plugin['autopsy']['options'] || $plugin['autopsy']['cron'] ) ) {
-				echo '<a href="' . esc_url( self::upgrade_url() ) . '" target="_blank" rel="noopener">' . esc_html__( 'Clean up (Pro)', 'persjay-graveyard' ) . '</a>';
+			} elseif ( $plugin['active'] ) {
+				echo '<span class="description">' . esc_html__( 'In use: nothing to clean', 'persjay-graveyard' ) . '</span>';
+			} elseif ( ! has_filter( 'pjgy_plugin_actions' ) && $has_data ) {
+				echo '<a class="button button-small" href="' . esc_url( self::upgrade_url() ) . '" target="_blank" rel="noopener">' . esc_html__( 'Clean up (Pro)', 'persjay-graveyard' ) . '</a>';
+			} else {
+				echo '<span class="description">' . esc_html__( 'Nothing to clean', 'persjay-graveyard' ) . '</span>';
 			}
+			self::print_row_links( $plugin, $scan['plugins'] );
 			if ( in_array( $plugin['status'], array( 'closed', 'abandoned', 'ignored' ), true ) && current_user_can( 'manage_options' ) ) {
 				$is_ignored = 'ignored' === $plugin['status'];
 				echo '<div class="pjgy-ignore">';
@@ -766,11 +1062,54 @@ final class PJGY_Admin {
 	}
 
 	/**
+	 * Extra buttons under a plugin's actions: inspect its footprint (Pro) and, for an inactive
+	 * plugin nothing active depends on, Delete through WordPress's own confirmation screen.
+	 *
+	 * @param array $plugin  Plugin entry.
+	 * @param array $plugins All plugin entries of the scan.
+	 */
+	private static function print_row_links( array $plugin, array $plugins ) {
+		$links = array();
+
+		if ( class_exists( 'PJGY_Footprint' ) && PJGY_Plans::can( 'full_cleanup' ) ) {
+			$links[] = '<a class="button button-small" href="' . esc_url( add_query_arg( 'pjgy_plugin', rawurlencode( $plugin['file'] ), self::page_url( 'footprint' ) ) ) . '">' . esc_html__( 'Inspect', 'persjay-graveyard' ) . '</a>';
+		}
+
+		$needed = false;
+		foreach ( isset( $plugin['required_by'] ) ? (array) $plugin['required_by'] : array() as $file ) {
+			if ( ! empty( $plugins[ $file ]['active'] ) ) {
+				$needed = true;
+			}
+		}
+		if ( ! $plugin['active'] && ! $needed && 'ignored' !== $plugin['status'] && current_user_can( 'delete_plugins' ) ) {
+			// WordPress's own delete flow: it lists the files and asks for confirmation before anything is removed.
+			$base    = is_multisite() ? network_admin_url( 'plugins.php' ) : admin_url( 'plugins.php' );
+			$url     = wp_nonce_url(
+				add_query_arg(
+					array(
+						'action'        => 'delete-selected',
+						'checked[]'     => $plugin['file'],
+						'plugin_status' => 'inactive',
+					),
+					$base
+				),
+				'bulk-plugins'
+			);
+			$links[] = '<a class="button button-small" href="' . esc_url( $url ) . '" title="' . esc_attr__( 'Opens the WordPress confirmation screen. Nothing is deleted until you confirm there.', 'persjay-graveyard' ) . '">' . esc_html__( 'Delete…', 'persjay-graveyard' ) . '</a>';
+		}
+
+		if ( $links ) {
+			echo '<div class="pjgy-row-links">' . wp_kses( implode( ' ', $links ), self::allowed_action_html() ) . '</div>';
+		}
+	}
+
+	/**
 	 * Autopsy cell: a one-line summary that opens into the details.
 	 *
-	 * @param array $a Autopsy data.
+	 * @param array $a       Autopsy data.
+	 * @param array $plugins Plugin entries of the scan, to name plugins that share tables.
 	 */
-	private static function print_autopsy( array $a ) {
+	private static function print_autopsy( array $a, array $plugins = array() ) {
 		$table_bytes = 0;
 		foreach ( $a['tables'] as $table ) {
 			$table_bytes += $table['bytes'];
@@ -815,7 +1154,15 @@ final class PJGY_Admin {
 			/* translators: %s: size */
 			echo '<li>' . esc_html( sprintf( __( 'Upload folder (%s)', 'persjay-graveyard' ), size_format( $a['uploads'] ) ) ) . '</li>';
 		}
-		echo '</ul></details>';
+		if ( ! empty( $a['shared'] ) ) {
+			foreach ( $a['shared'] as $table => $files ) {
+				/* translators: 1: table name, 2: plugin names */
+				echo '<li class="pjgy-shared">' . esc_html( sprintf( __( '%1$s also matches %2$s', 'persjay-graveyard' ), $table, implode( ', ', PJGY_Scanner::plugin_names( $files, $plugins ) ) ) ) . '</li>';
+			}
+		}
+		echo '</ul>';
+		echo '<p class="description">' . esc_html__( 'Matched by name, so some items may belong to a plugin with a similar name.', 'persjay-graveyard' ) . '</p>';
+		echo '</details>';
 	}
 
 	/**
@@ -832,27 +1179,76 @@ final class PJGY_Admin {
 			}
 		);
 
-		echo '<p class="description">' . esc_html__( 'Inactive themes do not run on your pages, but they take up space, bulk up backups and can carry outdated code. Persjay Graveyard keeps a fallback theme installed so you have a backup if your active theme stops working.', 'persjay-graveyard' ) . '</p>';
+		self::intro(
+			__( 'Inactive themes do not run on your pages, but they take up space, add to backups and can carry outdated code.', 'persjay-graveyard' ),
+			array(
+				__( 'One inactive theme is kept as a fallback, in case your active theme stops working. It does not count against the score.', 'persjay-graveyard' ),
+				__( 'The parent of your active theme, and parents of other installed child themes, are always kept.', 'persjay-graveyard' ),
+				__( 'Themes are checked against WordPress.org by folder name. “Not updated in years” means no update for 2 years or more. Premium and custom themes are not listed there, so they are not checked.', 'persjay-graveyard' ),
+				__( 'A child theme gets its updates through its parent theme, so the parent’s status is what matters.', 'persjay-graveyard' ),
+				__( 'Removed themes are saved to a snapshot first, so they can be restored.', 'persjay-graveyard' ),
+			)
+		);
+
+		$labels = PJGY_Explain::theme_labels();
 
 		echo '<table class="widefat striped pjgy-table"><thead><tr>';
-		foreach ( array( __( 'Theme', 'persjay-graveyard' ), __( 'State', 'persjay-graveyard' ), __( 'Size', 'persjay-graveyard' ), __( 'Actions', 'persjay-graveyard' ) ) as $head ) {
+		foreach ( array( __( 'Theme', 'persjay-graveyard' ), __( 'Status', 'persjay-graveyard' ), __( 'State', 'persjay-graveyard' ), __( 'Last update', 'persjay-graveyard' ), __( 'Size', 'persjay-graveyard' ), __( 'Actions', 'persjay-graveyard' ) ) as $head ) {
 			echo '<th>' . esc_html( $head ) . '</th>';
 		}
 		echo '</tr></thead><tbody>';
 
 		foreach ( $themes as $theme ) {
-			echo '<tr><td><strong>' . esc_html( $theme['name'] ) . '</strong><br><span class="description">' . esc_html( $theme['version'] ) . '</span></td>';
-			echo '<td>' . wp_kses( self::state_badge( $theme['active'] ? __( 'In use', 'persjay-graveyard' ) : __( 'Inactive', 'persjay-graveyard' ), (bool) $theme['active'] ), self::allowed_action_html() ) . '</td>';
-			echo '<td>' . esc_html( size_format( $theme['size'] ) ) . '</td>';
-			$actions = (string) apply_filters( 'pjgy_theme_actions', '', $theme );
-			if ( '' !== $actions ) {
-				echo '<td>' . wp_kses( $actions, self::allowed_action_html() ) . '</td>';
-			} elseif ( ! has_filter( 'pjgy_theme_actions' ) && ! $theme['active'] ) {
-				echo '<td><a href="' . esc_url( self::upgrade_url() ) . '" target="_blank" rel="noopener">' . esc_html__( 'Remove (Pro)', 'persjay-graveyard' ) . '</a></td>';
-			} else {
-				echo '<td></td>';
+			$status = isset( $theme['status'], $labels[ $theme['status'] ] ) ? $theme['status'] : 'unverified';
+			echo '<tr><td><strong>' . esc_html( $theme['name'] ) . '</strong><br><span class="description">' . esc_html( $theme['version'] ) . '</span>';
+			if ( ! empty( $theme['parent_name'] ) ) {
+				/* translators: %s: parent theme name */
+				echo '<br><span class="pjgy-dep">' . esc_html( sprintf( __( 'Child of %s', 'persjay-graveyard' ), $theme['parent_name'] ) ) . '</span>';
 			}
-			echo '</tr>';
+			echo '</td>';
+
+			// Scans from before theme checks have no status yet.
+			echo '<td>';
+			if ( isset( $theme['status'] ) ) {
+				$explain   = PJGY_Explain::theme( $theme, $scan['themes'] );
+				$badge     = array(
+					'ok'         => 'ok',
+					'abandoned'  => 'abandoned',
+					'vendor'     => 'vendor',
+					'child'      => 'vendor',
+					'unverified' => 'pending',
+				);
+				echo '<span class="pjgy-badge pjgy-badge-' . esc_attr( $badge[ $status ] ) . '">' . esc_html( $labels[ $status ] ) . '</span>';
+				if ( '' !== $explain['action'] ) {
+					echo '<div class="pjgy-next"><strong>' . esc_html__( 'Next step:', 'persjay-graveyard' ) . '</strong> ' . esc_html( $explain['action'] ) . '</div>';
+				}
+				if ( $explain['evidence'] || '' !== $explain['certainty'] ) {
+					echo '<details class="pjgy-why"><summary>' . esc_html__( 'Why?', 'persjay-graveyard' ) . '</summary>';
+					PJGY_Explain::print_evidence( $explain['evidence'] );
+					if ( '' !== $explain['certainty'] ) {
+						echo '<p><strong>' . esc_html__( 'How sure:', 'persjay-graveyard' ) . '</strong> ' . esc_html( $explain['certainty'] ) . '</p>';
+					}
+					echo '</details>';
+				}
+			} else {
+				echo '<span class="description">' . esc_html__( 'Scan again to check', 'persjay-graveyard' ) . '</span>';
+			}
+			echo '</td>';
+
+			echo '<td>' . wp_kses( self::state_badge( $theme['active'] ? __( 'In use', 'persjay-graveyard' ) : __( 'Inactive', 'persjay-graveyard' ), (bool) $theme['active'] ), self::allowed_action_html() ) . '</td>';
+			echo '<td>' . ( ! empty( $theme['last_updated'] ) ? esc_html( wp_date( get_option( 'date_format' ), (int) $theme['last_updated'] ) ) : '&mdash;' ) . '</td>';
+			echo '<td>' . esc_html( size_format( $theme['size'] ) ) . '</td>';
+
+			$actions = (string) apply_filters( 'pjgy_theme_actions', '', $theme );
+			echo '<td>';
+			if ( '' !== $actions ) {
+				echo wp_kses( $actions, self::allowed_action_html() );
+			} elseif ( $theme['active'] ) {
+				echo '<span class="description">' . esc_html__( 'In use', 'persjay-graveyard' ) . '</span>';
+			} elseif ( ! has_filter( 'pjgy_theme_actions' ) ) {
+				echo '<a class="button button-small" href="' . esc_url( self::upgrade_url() ) . '" target="_blank" rel="noopener">' . esc_html__( 'Remove (Pro)', 'persjay-graveyard' ) . '</a>';
+			}
+			echo '</td></tr>';
 		}
 
 		echo '</tbody></table>';
@@ -866,16 +1262,24 @@ final class PJGY_Admin {
 	private static function render_tables( array $scan ) {
 		$orphans = $scan['orphans'];
 
-		echo '<p>' . esc_html__( 'These tables use this site\'s prefix but no installed plugin, theme or must-use plugin accounts for them. The match is based on names, so check each one before deleting.', 'persjay-graveyard' ) . '</p>';
+		self::intro(
+			__( 'Tables that use this site’s prefix, but that no installed plugin, theme or must-use plugin claims.', 'persjay-graveyard' ),
+			array(
+				__( 'Matching is by name, so each table gets a confidence level, its likely owner and the evidence behind it. Check before deleting.', 'persjay-graveyard' ),
+				__( 'Use “Your decision” to confirm a leftover, or to mark a table as still in use so it leaves this list.', 'persjay-graveyard' ),
+				__( 'A restorable snapshot is saved before deletion on every plan. If saving fails, nothing is deleted.', 'persjay-graveyard' ),
+				__( 'Table snapshots only cover the selected tables. Keep a full site backup too.', 'persjay-graveyard' ),
+			)
+		);
 
 		if ( ! $orphans ) {
 			echo '<div class="pjgy-card"><p>' . esc_html__( 'No orphaned tables found.', 'persjay-graveyard' ) . '</p></div>';
+			self::render_in_use_tables();
 			self::render_ignored_tables();
 			return;
 		}
 
 		$can_delete = current_user_can( PJGY_Cleanup::capability() );
-		echo '<div class="notice notice-info inline pjgy-notice"><p>' . esc_html__( 'A restorable table snapshot is saved before deletion on every plan. If saving fails, nothing is deleted. Keep a full site backup too: table snapshots only cover the selected tables.', 'persjay-graveyard' ) . '</p></div>';
 
 		if ( $can_delete ) {
 			echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" id="pjgy-tables-form">';
@@ -889,32 +1293,91 @@ final class PJGY_Admin {
 			'medium' => __( 'Medium', 'persjay-graveyard' ),
 			'low'    => __( 'Low', 'persjay-graveyard' ),
 		);
+		$sources = array(
+			'former'    => __( 'Removed plugin', 'persjay-graveyard' ),
+			'known'     => __( 'Known plugin, not installed', 'persjay-graveyard' ),
+			'resembles' => __( 'Similar installed plugin', 'persjay-graveyard' ),
+		);
+		$plugins = get_plugins();
 
-		echo '<table class="widefat striped pjgy-table"><thead><tr>';
+		echo '<table class="widefat striped pjgy-table pjgy-findings"><thead><tr>';
 		if ( $can_delete ) {
 			echo '<td class="check-column"></td>';
 		}
-		foreach ( array( __( 'Table', 'persjay-graveyard' ), __( 'Rows', 'persjay-graveyard' ), __( 'Size', 'persjay-graveyard' ), __( 'Confidence', 'persjay-graveyard' ), __( 'Why it is listed', 'persjay-graveyard' ) ) as $head ) {
+		foreach ( array( __( 'Table', 'persjay-graveyard' ), __( 'Confidence', 'persjay-graveyard' ), __( 'Suspected owner', 'persjay-graveyard' ), __( 'Evidence and next step', 'persjay-graveyard' ), __( 'Your decision', 'persjay-graveyard' ) ) as $head ) {
 			echo '<th>' . esc_html( $head ) . '</th>';
 		}
 		echo '</tr></thead><tbody>';
 
 		foreach ( $orphans as $orphan ) {
+			$level = isset( $confidence[ $orphan['confidence'] ] ) ? $orphan['confidence'] : 'medium';
 			echo '<tr>';
 			if ( $can_delete ) {
-				echo '<th scope="row" class="check-column"><input type="checkbox" name="pjgy_tables[]" class="pjgy-table-check" data-confidence="' . esc_attr( $orphan['confidence'] ) . '" value="' . esc_attr( $orphan['name'] ) . '"></th>';
+				echo '<th scope="row" class="check-column"><input type="checkbox" name="pjgy_tables[]" class="pjgy-table-check" data-confidence="' . esc_attr( $level ) . '" value="' . esc_attr( $orphan['name'] ) . '"></th>';
 			}
-			echo '<td><code>' . esc_html( $orphan['name'] ) . '</code></td>';
-			echo '<td>' . esc_html( number_format_i18n( $orphan['rows'] ) ) . '</td>';
-			echo '<td>' . esc_html( size_format( $orphan['bytes'] ) ) . '</td>';
-			echo '<td><span class="pjgy-badge pjgy-conf-' . esc_attr( $orphan['confidence'] ) . '">' . esc_html( $confidence[ $orphan['confidence'] ] ) . '</span></td>';
-			echo '<td>' . esc_html( $orphan['reason'] ) . '</td>';
+			echo '<td><code>' . esc_html( $orphan['name'] ) . '</code><br><span class="description">' . esc_html(
+				sprintf(
+					/* translators: 1: number of rows, 2: size */
+					_n( '%1$s row, %2$s', '%1$s rows, %2$s', (int) $orphan['rows'], 'persjay-graveyard' ),
+					number_format_i18n( $orphan['rows'] ),
+					size_format( $orphan['bytes'] )
+				)
+			) . '</span></td>';
+
+			echo '<td><span class="pjgy-badge pjgy-conf-' . esc_attr( $level ) . '">' . esc_html( $confidence[ $level ] ) . '</span>';
+			if ( ! empty( $orphan['marked'] ) ) {
+				echo '<br><span class="pjgy-dep">' . esc_html__( 'Confirmed by you', 'persjay-graveyard' ) . '</span>';
+			}
+			echo '<br><small class="description">' . esc_html( isset( $orphan['uncertainty'] ) ? $orphan['uncertainty'] : $orphan['reason'] ) . '</small></td>';
+
+			echo '<td>';
+			if ( ! empty( $orphan['owner'] ) ) {
+				echo '<strong>' . esc_html( $orphan['owner'] ) . '</strong>';
+				if ( isset( $sources[ $orphan['owner_source'] ] ) ) {
+					echo '<br><small class="description">' . esc_html( $sources[ $orphan['owner_source'] ] ) . '</small>';
+				}
+			} else {
+				echo '<span class="description">' . esc_html__( 'Unknown', 'persjay-graveyard' ) . '</span>';
+			}
+			echo '</td>';
+
+			echo '<td>';
+			if ( ! empty( $orphan['action'] ) ) {
+				echo '<div class="pjgy-next"><strong>' . esc_html__( 'Next step:', 'persjay-graveyard' ) . '</strong> ' . esc_html( $orphan['action'] ) . '</div>';
+			}
+			if ( ! empty( $orphan['evidence'] ) ) {
+				echo '<details class="pjgy-why"><summary>' . esc_html__( 'Evidence', 'persjay-graveyard' ) . '</summary>';
+				PJGY_Explain::print_evidence( $orphan['evidence'] );
+				echo '</details>';
+			} else {
+				echo '<span class="description">' . esc_html( $orphan['reason'] ) . '</span>';
+			}
+			echo '</td>';
+
+			echo '<td>';
+			$current = ! empty( $orphan['marked'] ) ? 'leftover' : '';
+			echo '<label class="screen-reader-text" for="pjgy-owner-' . esc_attr( md5( $orphan['name'] ) ) . '">' . esc_html__( 'Ownership', 'persjay-graveyard' ) . '</label>';
+			echo '<select class="pjgy-owner" id="pjgy-owner-' . esc_attr( md5( $orphan['name'] ) ) . '" name="pjgy_owner[' . esc_attr( $orphan['name'] ) . ']"' . disabled( $can_delete, false, false ) . '>';
+			echo '<option value=""' . selected( $current, '', false ) . '>' . esc_html__( 'Not sure (automatic)', 'persjay-graveyard' ) . '</option>';
+			echo '<option value="leftover"' . selected( $current, 'leftover', false ) . '>' . esc_html__( 'Confirmed leftover', 'persjay-graveyard' ) . '</option>';
+			echo '<optgroup label="' . esc_attr__( 'Still in use by', 'persjay-graveyard' ) . '">';
+			echo '<option value="in_use:other">' . esc_html__( 'Another application or custom code', 'persjay-graveyard' ) . '</option>';
+			foreach ( $plugins as $file => $data ) {
+				echo '<option value="' . esc_attr( 'in_use:' . $file ) . '">' . esc_html( $data['Name'] ) . '</option>';
+			}
+			echo '</optgroup></select>';
+			echo '</td>';
 			echo '</tr>';
 		}
 
 		echo '</tbody></table>';
 
 		if ( $can_delete ) {
+			wp_nonce_field( 'pjgy_mark_tables', 'pjgy_mark_nonce', false );
+			echo '<p class="pjgy-actions">';
+			echo '<button type="submit" name="action" value="pjgy_mark_tables" class="button" id="pjgy-mark">' . esc_html__( 'Save decisions', 'persjay-graveyard' ) . '</button> ';
+			echo '<span class="description">' . esc_html__( 'Tables marked as in use leave this list and stop counting towards the score. Confirmed leftovers count as high confidence.', 'persjay-graveyard' ) . '</span>';
+			echo '</p>';
 			echo '<p class="pjgy-actions">';
 			echo '<button type="button" class="button" id="pjgy-select-high">' . esc_html__( 'Select high confidence', 'persjay-graveyard' ) . '</button> ';
 			echo '<label for="pjgy-confirm">' . esc_html__( 'Type DELETE to confirm:', 'persjay-graveyard' ) . '</label> ';
@@ -922,12 +1385,44 @@ final class PJGY_Admin {
 			echo '<button type="submit" class="button button-primary" id="pjgy-delete" disabled>' . esc_html__( 'Delete selected tables', 'persjay-graveyard' ) . '</button> ';
 			echo '<button type="submit" name="action" value="pjgy_ignore_tables" class="button" id="pjgy-ignore" disabled>' . esc_html__( 'Ignore selected tables', 'persjay-graveyard' ) . '</button>';
 			echo '</p>';
+			echo '<p class="pjgy-safety">' . esc_html__( 'A snapshot is saved first. If it cannot be saved, nothing is deleted.', 'persjay-graveyard' ) . '</p>';
 			echo '</form>';
 		} else {
-			echo '<p class="description">' . esc_html__( 'Only a network administrator can delete tables on a multisite network.', 'persjay-graveyard' ) . '</p>';
+			echo '<p class="description">' . esc_html__( 'Only a network administrator can delete tables or record decisions about them on a multisite network.', 'persjay-graveyard' ) . '</p>';
 		}
 
+		self::render_in_use_tables();
 		self::render_ignored_tables();
+	}
+
+	/**
+	 * Tables the owner marked as still in use, with a way to hand them back to automatic detection.
+	 */
+	private static function render_in_use_tables() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+		$existing = wp_list_pluck( PJGY_Scanner::all_tables(), 'name' );
+		$rows     = array();
+		foreach ( PJGY_Scanner::ownership() as $table => $mark ) {
+			if ( 'in_use' === $mark['state'] && in_array( $table, $existing, true ) ) {
+				$rows[ $table ] = $mark;
+			}
+		}
+		if ( ! $rows ) {
+			return;
+		}
+
+		echo '<div class="pjgy-card"><h2>' . esc_html__( 'Tables you marked as in use', 'persjay-graveyard' ) . '</h2>';
+		echo '<p class="description">' . esc_html__( 'These are never listed as leftovers or offered for deletion.', 'persjay-graveyard' ) . '</p><ul class="pjgy-autopsy">';
+		foreach ( $rows as $table => $mark ) {
+			echo '<li><code>' . esc_html( $table ) . '</code> ';
+			/* translators: %s: owner name */
+			echo esc_html( sprintf( __( 'used by %s', 'persjay-graveyard' ), PJGY_Scanner::owner_label( $mark['owner'] ) ) ) . ' ';
+			self::button_form( 'pjgy_unmark_table', array( 'table' => $table ), __( 'Check automatically again', 'persjay-graveyard' ), 'button button-small' );
+			echo '</li>';
+		}
+		echo '</ul></div>';
 	}
 
 	/**

@@ -1,84 +1,141 @@
 === Persjay Graveyard ===
 Contributors: jaypeeperos
-Tags: plugins, cleanup, database, abandoned plugins, maintenance
+Tags: abandoned plugins, orphaned tables, database cleanup, cleanup, maintenance
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.3.0
+Stable tag: 0.3.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Find dead, abandoned and leftover plugin clutter, see what it costs, and clean it up safely.
+Find closed and abandoned plugins, unused themes and tables left by removed plugins, with the evidence for each and snapshot-protected cleanup.
 
 == Description ==
 
 https://www.youtube.com/watch?v=lAR6W-UkEWY
 
-Persjay Graveyard scans your site and shows:
+Most WordPress sites carry dead weight: plugins that were closed on WordPress.org, plugins nobody has updated in years, themes that are never used, and database tables left behind by plugins you deleted long ago. Persjay Graveyard finds all of it, explains why each item was flagged, and lets you clean up with a safety net.
 
-* Plugins that were closed on WordPress.org or have not been updated for 2 years or more.
-* Inactive plugins and unused themes, with the space they take up.
-* An "autopsy" of each plugin: the database tables, saved options, cached values, scheduled tasks and upload folders it keeps.
-* Database tables left behind by plugins you already removed, with a confidence label for each.
-* A Persjay Graveyard Score from 0 to 100 and a dashboard widget.
+= What a scan shows =
 
-You can delete orphaned tables from the screen. Deletion needs a typed confirmation, only removes tables that are orphaned at that moment, and never touches core tables or tables of another WordPress install in the same database.
+* **Plugin status from WordPress.org.** Every installed plugin is labelled Maintained, Abandoned (no update in 2 years or more), Closed, or Premium / vendor. A plugin is only marked Closed or Abandoned when its name and author match the WordPress.org listing.
+* **Theme status.** Themes get the same treatment: Maintained, Not updated in years, Premium / vendor or Child theme, with the space each unused theme takes up.
+* **Orphaned database tables.** Tables left behind by plugins you already removed, each with a confidence label, the evidence behind it and its likely owner. Tables whose names resemble an installed plugin are capped at Medium confidence and never pre-selected.
+* **A plugin footprint.** The tables, saved options, cached values, scheduled tasks and upload folders a plugin keeps.
+* **Autoloaded options.** How much data WordPress loads on every page, measured on every scan.
+* **"Since your last scan".** New leftover tables, newly closed or abandoned plugins, plugins installed or removed, and changes in autoloaded options.
 
-**Free** includes automatic table snapshots before deletion and restore access, with 30-day retention. If a snapshot cannot be saved, no tables are deleted. These snapshots cover selected tables, not a full site backup.
+= A score that explains itself =
 
-**Pro** adds full cleanup of the options, cached values and scheduled tasks an inactive plugin left behind, one-click removal of unused themes, and scheduled scans with an email digest.
+The Persjay Graveyard Score (0 to 100) is split into **Maintenance** (closed or abandoned plugins, a security and support risk) and **Clutter** (inactive plugins, extra themes and leftover tables). Every deduction lists the rule behind it, so you can see exactly how the number adds up. The score also appears in a dashboard widget.
 
-**Business** adds closed-plugin alerts, replacement suggestions, auto-bury rules that wait for your approval, an activity log with CSV export, and WP-CLI commands.
+Every finding comes with its evidence, how sure the verdict is, and a recommended next step. You can record your own decision for a leftover table (confirmed leftover, or still in use) and ignore any plugin or table you know is fine.
 
-**Agency** adds a multisite network view with bulk actions, white-label branding and printable client reports.
+= Safe table cleanup, free =
 
-Pro, Business and Agency are optional paid plans, installed as a separate download. Everything in this plugin works without them. Plans, pricing and a free trial are on the [Persjay Graveyard page](https://persjay.com/plugins/persjay-graveyard/).
+You can delete orphaned tables right from the Orphaned tables screen. Deletion needs a typed confirmation, only removes tables that are still orphaned at that moment, and never touches WordPress core tables, shared tables, or tables that belong to another WordPress install in the same database.
+
+Before anything is deleted, Persjay Graveyard saves a **snapshot** of the selected tables (structure and rows). If the snapshot cannot be saved, nothing is deleted. In Free you get:
+
+* Automatic snapshots before every table deletion, kept for 30 days.
+* One-click restore, which never overwrites a table that already exists.
+* A Verify button that reads a snapshot back and checks its SHA-256 checksums and row counts.
+* ZIP downloads of any snapshot.
+* A choice of storage: Automatic, Database, or private ZIP files outside your web root.
+
+Snapshots cover the selected tables only. Keep a separate full site backup as well.
+
+= Optional paid plans =
+
+Everything above works without a license. If you want more, the paid plans are a separate download from persjay.com:
+
+* **Pro:** plugin autopsy with full cleanup of the options, cached values and scheduled tasks an inactive plugin left behind, one-click removal of unused themes, scheduled scans with an email digest, a History tab with your score over time, and snapshot retention from 30 to 365 days.
+* **Business:** closed-plugin alerts, replacement suggestions, auto-bury rules that wait for your approval, an activity log with CSV export, and WP-CLI commands.
+* **Agency:** a Network Admin view of plugin usage across every site in a multisite network, bulk actions, a shared snapshot retention policy, white-label branding and printable client reports.
+
+Plans, pricing and a free trial are on the [Persjay Graveyard page](https://persjay.com/plugins/persjay-graveyard/). Full documentation is at [persjay.com/docs/persjay-graveyard](https://persjay.com/docs/persjay-graveyard/).
 
 = Good to know =
 
-"Abandoned" is a signal, not a verdict: some small plugins are simply finished. Table matching is based on names, so check each table before deleting and keep a backup.
-
-= Where are snapshots stored? =
-
-Automatic storage prefers private ZIP files when the server supports them and uses the database otherwise. Saved storage choices take precedence. In Persjay Graveyard > Settings, all plans can choose private ZIP storage and enter an existing writable server directory outside all web roots. Persjay Graveyard > Snapshots shows the active storage and expiry dates. Existing snapshots remain in their original storage. Snapshots expire after 30 days by default and are removed during scheduled cleanup. If the private ZIP location is unavailable, ask your host to define PJGY_SNAPSHOT_PRIVATE_ROOT in wp-config.php as an existing writable directory outside all web roots. On hosts with web aliases or multiple document roots, use a location your host confirms is private. If legacy snapshots are on a separate filesystem, your host may need to move the snapshot folder manually. Cleanup stays blocked until storage is ready.
-
-= Can I download a ZIP without setting up a private folder? =
-
-Yes. Keep Database selected and use Download ZIP on a snapshot in Persjay Graveyard > Snapshots. ZIP downloads require the PHP ZIP extension. To save future ZIPs on the server, use Check ZIP storage in Persjay Graveyard > Settings.
+"Abandoned" is a signal, not a verdict: some small plugins are simply finished and still work fine. Table matching is based on names, so review each table's evidence before you delete it.
 
 == External services ==
 
-This plugin asks the WordPress.org plugin API (https://api.wordpress.org/plugins/info/1.2/) whether each installed plugin is still available and when it was last updated. Only the plugin folder name is sent, never your site address. This happens when you run a scan, and results are cached for 7 days. See the WordPress.org privacy policy: https://wordpress.org/about/privacy/
+This plugin asks the WordPress.org plugin API (https://api.wordpress.org/plugins/info/1.2/) and theme API (https://api.wordpress.org/themes/info/1.2/) whether each installed plugin and theme is still available and when it was last updated. Only the plugin or theme folder name is sent, never your site address. This happens when you run a scan; lookups that do not fit in one scan continue in the background. Results are cached for 7 days. See the WordPress.org privacy policy: https://wordpress.org/about/privacy/
 
 == Installation ==
 
-1. Upload the plugin to `/wp-content/plugins/persjay-graveyard`, or install it from the Plugins screen.
-2. Activate it.
-3. Open Persjay Graveyard and run your first scan.
+1. In your WordPress admin, go to Plugins > Add New, search for "Persjay Graveyard" and click Install Now. Or upload the plugin folder to `/wp-content/plugins/persjay-graveyard`.
+2. Activate the plugin.
+3. Open Persjay Graveyard in the admin menu and run your first scan.
+
+If you bought a paid plan, install the paid download and activate your license when prompted.
 
 == Frequently Asked Questions ==
 
-= Do I need Pro to restore deleted tables? =
+= Do I need a paid plan to restore deleted tables? =
 
-No. Automatic snapshots before table deletion and table restore are included in Free. Restore access does not require an active paid license. Snapshots are kept for 30 days.
+No. Automatic snapshots before table deletion, restore, Verify and ZIP downloads are all included in Free. Restoring never requires an active license. Free snapshots are kept for 30 days.
 
 = What happens if a snapshot cannot be saved? =
 
-Table deletion stops. No selected tables are deleted when the snapshot provider is unavailable or saving fails, including when the snapshot size limit is exceeded.
+Table deletion stops and no selected tables are deleted. This also applies when the snapshot storage is unavailable or the snapshot size limit is exceeded. If deletion is blocked, check Persjay Graveyard > Settings to make sure snapshot storage is ready.
 
 = Are snapshots a full site backup? =
 
-No. Table snapshots cover only the selected tables, including their structure and rows. They do not back up the whole database or your WordPress files. Keep a separate full site backup. Restoring a table snapshot will not overwrite a table that already exists.
+No. Table snapshots cover only the selected tables, including their structure and rows. They do not back up the whole database or your WordPress files, so keep a separate full site backup.
+
+= Why is a plugin marked "Abandoned" when it still works? =
+
+Abandoned only means the plugin has not been updated on WordPress.org for 2 years or more. Some plugins are simply finished. Check the evidence, and use Ignore if you are happy to keep it.
+
+= Some plugins still say they are waiting for a WordPress.org check. =
+
+Large sites may need more than one round of lookups. They continue in the background and finish faster while the screen is open. Wait a moment and refresh, or use Retry.
+
+= Where are snapshots stored? =
+
+Automatic storage uses private ZIP files when the server supports them and the database otherwise. You can choose Database or Private ZIP in Persjay Graveyard > Settings, and Persjay Graveyard > Snapshots shows the active storage and each snapshot's expiry date. Existing snapshots stay in their original storage.
+
+Private ZIP storage needs an existing, writable directory outside all web roots. If none is available, ask your host to define `PJGY_SNAPSHOT_PRIVATE_ROOT` in `wp-config.php`. On hosts with web aliases or multiple document roots, use a location your host confirms is private.
+
+= Can I download a ZIP without setting up a private folder? =
+
+Yes. Keep Database storage selected and use Download ZIP on a snapshot in Persjay Graveyard > Snapshots. ZIP downloads need the PHP ZIP extension.
+
+= Does it work on multisite? =
+
+Yes. Each site can be scanned on its own. The Agency plan adds a Network Admin view with plugin usage across every site and bulk actions, which skip archived, spam and deleted sites.
 
 == Screenshots ==
 
-1. The overview: your Persjay Graveyard Score and what needs attention.
-2. Every installed plugin with its WordPress.org status, size and leftovers.
-3. Database tables left behind by removed plugins, each with a confidence label and a typed confirmation before deletion.
-4. Unused themes and the space they take up.
-5. The dashboard widget.
+1. The Overview: your Persjay Graveyard Score split into Maintenance and Clutter, what needs attention, and what changed since your last scan.
+2. Orphaned tables: each leftover table with its confidence, evidence and likely owner, your own decision, and cleanup controls.
+3. Snapshots: saved table snapshots with verification results, one-click restore and ZIP downloads (Free).
+4. Settings: choose where snapshots are stored and check private ZIP storage (Free).
+5. Plugin autopsy: select a plugin and click Inspect to see the tables, options, scheduled tasks and folders it keeps (Pro).
+6. The Schedule tab: recurring scans, email digest recipients and closure alerts (Pro).
+7. Auto-bury: choose which items are proposed for cleanup and how long to wait before proposing them (Business).
+8. Activity log with CSV export, printing and retention controls (Business). Event rows are hidden in this screenshot for privacy.
+9. Network Admin: plugin status and usage across every site in a multisite network, with bulk actions and network snapshot retention (Agency).
 
 == Changelog ==
+
+= 0.3.1 =
+* Every finding now explains itself: the evidence behind it, how sure the verdict is, and a recommended next step. Leftover tables also show their likely owner, including plugins that were removed from the site.
+* Record your own decision for a leftover table: confirm it as a leftover, or mark it as still in use by a plugin or another application.
+* The score is split into Maintenance and Clutter, and every deduction lists its rule. Tables with only weak signs of being left over are listed but no longer cost points, and tables with mixed signs cost half.
+* New "Since your last scan" summary: new leftover tables, newly closed or abandoned plugins, installed and removed plugins, and changes in autoloaded options.
+* Autoloaded options are measured on every scan.
+* Declared plugin dependencies (Requires Plugins) are shown, and tables that two installed plugins both match by name are flagged as possibly shared.
+* WordPress.org checks that do not fit in one scan now show progress, continue faster while the screen is open, can be retried, and are labelled as partial results.
+* Snapshots record SHA-256 checksums and per-table row counts. A new Verify button reads a snapshot back and checks it without changing anything.
+* Themes now get a status like plugins: Maintained, Not updated in years, Premium / vendor or Child theme, with the evidence and a next step. An outdated theme in use counts towards the Maintenance score.
+* Plugin rows always show what can be done: Inspect (Pro) and Delete, which opens the WordPress confirmation screen. Tabs open with a short summary, with details under "How this works".
+* Fixed: Hello Dolly was shown as a premium plugin, because it is listed on WordPress.org under a different name than its file.
+* Fixed: ZIP downloads of snapshots made since 0.3.0 failed. Downloads now include a README describing the format.
+* Pro: the activity log can be cleared, and kept for 30, 90, 180 or 365 days.
+* Pro: new History tab with the score over time, changes between every scan, and measured cleanup results. Scheduled digests list what changed since the last scan. Leftover cleanup refuses to run when another installed plugin declares a dependency on the plugin.
 
 = 0.3.0 =
 * Renamed to Persjay Graveyard (slug persjay-graveyard). Paid installs move their settings and snapshots over automatically.
