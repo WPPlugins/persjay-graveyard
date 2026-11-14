@@ -28,6 +28,7 @@ final class PJGY_Snapshots {
 		add_action( 'pjgy_render_tab_snapshot-settings', array( __CLASS__, 'render_settings' ) );
 		add_action( 'admin_post_pjgy_snapshot_storage', array( __CLASS__, 'save_storage' ) );
 		add_action( 'admin_post_pjgy_download_snapshot', array( __CLASS__, 'handle_download' ) );
+		add_action( 'admin_post_pjgy_import_snapshot', array( __CLASS__, 'handle_import' ) );
 		add_action( 'admin_post_pjgy_restore', array( __CLASS__, 'handle_restore' ) );
 		add_action( 'admin_post_pjgy_delete_snapshot', array( __CLASS__, 'handle_delete' ) );
 		add_action( 'admin_post_pjgy_verify_snapshot', array( __CLASS__, 'handle_verify' ) );
@@ -1085,6 +1086,9 @@ final class PJGY_Snapshots {
 		if ( ! $meta ) {
 			return new WP_Error( 'pjgy_missing', __( 'That snapshot no longer exists.', 'persjay-graveyard' ) );
 		}
+		if ( isset( $meta['imported'] ) && ! empty( $meta['themes'] ) && ! current_user_can( 'install_themes' ) ) {
+			return new WP_Error( 'pjgy_import_themes', __( 'Restoring imported theme code requires permission to install themes.', 'persjay-graveyard' ) );
+		}
 
 		$base = isset( $meta['files'] ) ? self::stage_database( $id, $meta['files'] ) : self::base_dir();
 		if ( is_wp_error( $base ) ) {
@@ -1314,7 +1318,7 @@ final class PJGY_Snapshots {
 		$cut  = time() - max( 1, $days ) * DAY_IN_SECONDS;
 
 		foreach ( self::all() as $snap ) {
-			if ( $snap['created'] < $cut ) {
+			if ( ( $snap['imported'] ?? $snap['created'] ) < $cut ) {
 				self::delete( $snap['id'] );
 			}
 		}
@@ -1331,6 +1335,78 @@ final class PJGY_Snapshots {
 	}
 
 	/* ------------------------------------------------------------------ admin */
+
+	/** Imports a downloaded ZIP as a new snapshot; never restores its contents. */
+	public static function import_zip( $archive ) {
+		if ( ! current_user_can( PJGY_Cleanup::capability() ) ) {
+			return new WP_Error( 'pjgy_import_permission', __( 'You are not allowed to import snapshots.', 'persjay-graveyard' ) );
+		}
+		$stage = self::staging_base();
+		if ( is_wp_error( $stage ) ) {
+			return $stage;
+		}
+		require_once __DIR__ . '/class-pjgy-snapshot-import.php';
+		try {
+			$meta = PJGY_Snapshot_Import::unpack( $archive, $stage );
+			if ( is_wp_error( $meta ) ) {
+				return $meta;
+			}
+			// Never trust an exported ID or storage bookkeeping on upload.
+			$meta['id']       = gmdate( 'Ymd-His' ) . '-' . strtolower( wp_generate_password( 6, false, false ) );
+			$meta['imported'] = time();
+			$id = $meta['id'];
+			if ( self::meta( $id ) || ! self::filesystem()->put_contents( $stage . '/meta.json', wp_json_encode( $meta ), 0600 ) ) {
+				return new WP_Error( 'pjgy_import_save', __( 'Could not save the imported snapshot. Please try again.', 'persjay-graveyard' ) );
+			}
+			if ( self::database_mode( true ) ) {
+				$result = self::save_database( $id, $stage, $meta );
+			} else {
+				$base = self::base_dir();
+				if ( is_wp_error( $base ) ) {
+					return $base;
+				}
+				$result = self::save_zip( $id, $stage );
+				if ( ! is_wp_error( $result ) ) {
+					$target = $base . '/' . $id;
+					if ( ! @mkdir( $target, 0700 ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir -- Reserve a new ID exclusively, without merging existing directories.
+						return new WP_Error( 'pjgy_import_save', __( 'Could not create private storage for the imported snapshot.', 'persjay-graveyard' ) );
+					}
+					// Copy across filesystems, publishing metadata last so partial imports cannot be listed.
+					if ( ! self::filesystem()->copy( $stage . '/snapshot.zip', $target . '/snapshot.zip', false, 0600 ) || ! self::filesystem()->copy( $stage . '/meta.json', $target . '/meta.json', false, 0600 ) ) {
+						self::remove_dir( $target );
+						$result = new WP_Error( 'pjgy_import_save', __( 'Could not save the imported snapshot in private storage.', 'persjay-graveyard' ) );
+					}
+				}
+			}
+			if ( ! is_wp_error( $result ) ) {
+				$checked = self::verify( $id );
+				if ( is_wp_error( $checked ) || ! $checked['ok'] ) {
+					self::delete( $id );
+					return new WP_Error( 'pjgy_import_verify', __( 'The imported copy could not be verified in storage, so it was removed. Please try again.', 'persjay-graveyard' ) );
+				}
+			}
+			return $result;
+		} finally {
+			self::remove_dir( $stage );
+		}
+	}
+
+	/** Handles the multipart upload without putting snapshot data in public uploads. */
+	public static function handle_import() {
+		check_admin_referer( 'pjgy_import_snapshot' );
+		if ( ! current_user_can( PJGY_Cleanup::capability() ) ) {
+			wp_die( esc_html__( 'You are not allowed to import snapshots.', 'persjay-graveyard' ), '', array( 'response' => 403 ) );
+		}
+		$upload = $_FILES['snapshot_zip'] ?? null; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Validate the PHP upload record and archive below; no client filename is used as a path.
+		if ( ! is_array( $upload ) || ! isset( $upload['error'], $upload['tmp_name'] ) || UPLOAD_ERR_OK !== $upload['error'] || ! is_string( $upload['tmp_name'] ) || ! is_uploaded_file( $upload['tmp_name'] ) ) {
+			$result = new WP_Error( 'pjgy_import_upload', __( 'Choose a snapshot ZIP within the server upload limit and try again.', 'persjay-graveyard' ) );
+		} else {
+			$result = self::import_zip( $upload['tmp_name'] );
+		}
+		self::flash( is_wp_error( $result ) ? 'error' : 'success', is_wp_error( $result ) ? $result->get_error_message() : __( 'Snapshot imported and checked. Review its contents and Check details below, then choose Restore when ready. Nothing has been restored yet.', 'persjay-graveyard' ) );
+		wp_safe_redirect( PJGY_Admin::page_url( 'snapshots' ) );
+		exit;
+	}
 
 	/**
 	 * Handles the Restore button.
@@ -1469,7 +1545,8 @@ final class PJGY_Snapshots {
 			'  {"option"} a saved option and {"cron"} a scheduled task.',
 			'- theme-*.zip: a removed theme folder.',
 			'',
-			'To restore on this site, use Persjay Graveyard > Snapshots > Restore.',
+			'To recover this downloaded copy, use Persjay Graveyard > Snapshots > Import snapshot ZIP on the original site.',
+			'Import validates and saves a new snapshot. Review its Check details, then choose Restore separately.',
 			'Before relying on a snapshot, use Verify on the Snapshots screen. Test restores on a disposable copy of the site.',
 			'Table snapshots only cover the tables listed in meta.json. They do not replace a full site backup.',
 		);
@@ -1820,7 +1897,7 @@ final class PJGY_Snapshots {
 				__( 'Database storage allows up to 64 MB per snapshot and 256 MB in total. Changing storage applies to new snapshots only.', 'persjay-graveyard' ),
 				__( 'Verify reads a snapshot back without changing anything: the stored copy, checksums, every data line, row counts, theme archives, and whether a restore would be blocked.', 'persjay-graveyard' ),
 				__( 'For full confidence, also test a restore on a disposable copy of the site.', 'persjay-graveyard' ),
-				class_exists( 'ZipArchive' ) ? __( 'ZIP downloads contain snapshot data. Keep downloaded copies in a safe place.', 'persjay-graveyard' ) : '',
+				class_exists( 'ZipArchive' ) ? __( 'Keep downloaded ZIPs in a safe place. Import snapshot ZIP adds a downloaded copy back on this site, even after the original expires. Importing does not restore anything and starts a fresh retention period.', 'persjay-graveyard' ) : '',
 				__( 'Snapshots only cover what was removed. They do not replace a full site backup.', 'persjay-graveyard' ),
 			)
 		);
@@ -1852,6 +1929,23 @@ final class PJGY_Snapshots {
 		);
 		PJGY_Admin::facts( $facts );
 
+		if ( current_user_can( PJGY_Cleanup::capability() ) ) {
+			echo '<details class="pjgy-card pjgy-import"><summary>' . esc_html__( 'Import snapshot ZIP', 'persjay-graveyard' ) . '</summary>';
+			if ( class_exists( 'ZipArchive' ) ) {
+				echo '<p id="pjgy-import-help">' . esc_html__( 'Upload a ZIP downloaded from Graveyard on this site. It will be checked and added to this list. Review it before choosing Restore.', 'persjay-graveyard' ) . '</p>';
+				echo '<form method="post" enctype="multipart/form-data" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
+				echo '<input type="hidden" name="action" value="pjgy_import_snapshot">';
+				wp_nonce_field( 'pjgy_import_snapshot' );
+				echo '<p><label for="pjgy-snapshot-zip">' . esc_html__( 'Snapshot ZIP', 'persjay-graveyard' ) . '</label> <input type="file" id="pjgy-snapshot-zip" name="snapshot_zip" accept=".zip,application/zip" aria-describedby="pjgy-import-help pjgy-import-limit" required></p>';
+				/* translators: %s: maximum upload size */
+				echo '<p class="description" id="pjgy-import-limit">' . esc_html( sprintf( __( 'Maximum ZIP upload: %s. Only import trusted snapshots; they may contain theme code and sensitive data.', 'persjay-graveyard' ), size_format( min( wp_max_upload_size(), 200 * MB_IN_BYTES ) ) ) ) . '</p>';
+				echo '<p><button type="submit" class="button">' . esc_html__( 'Import snapshot ZIP', 'persjay-graveyard' ) . '</button></p></form>';
+			} else {
+				echo '<p>' . esc_html__( 'Snapshot ZIP import requires the PHP ZIP extension. Ask your host to enable it.', 'persjay-graveyard' ) . '</p>';
+			}
+			echo '</details>';
+		}
+
 		// Only a real problem gets a notice: ZIP storage chosen (or configured) but unusable.
 		$private = self::base_dir();
 		if ( is_wp_error( $private ) ) {
@@ -1876,12 +1970,17 @@ final class PJGY_Snapshots {
 		$days = self::retention_days();
 		foreach ( $snaps as $snap ) {
 			echo '<tr>';
-			echo '<td>' . esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $snap['created'] ) ) . '</td>';
+			echo '<td>' . esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $snap['created'] ) );
+			if ( isset( $snap['imported'] ) ) {
+				/* translators: %s: import date */
+				echo '<br><span class="description">' . esc_html( sprintf( __( 'Imported %s', 'persjay-graveyard' ), wp_date( get_option( 'date_format' ), $snap['imported'] ) ) ) . '</span>';
+			}
+			echo '</td>';
 			echo '<td>' . esc_html( self::describe( $snap ) ) . '</td>';
 			echo '<td>' . esc_html( number_format_i18n( $snap['rows'] ) ) . '</td>';
 			echo '<td>' . esc_html( isset( $snap['files'] ) ? __( 'Database', 'persjay-graveyard' ) : __( 'Private files', 'persjay-graveyard' ) ) . '</td>';
 			echo '<td>' . esc_html( size_format( $snap['bytes'] ) ) . '</td>';
-			echo '<td>' . esc_html( wp_date( get_option( 'date_format' ), $snap['created'] + $days * DAY_IN_SECONDS ) ) . '</td>';
+			echo '<td>' . esc_html( wp_date( get_option( 'date_format' ), ( $snap['imported'] ?? $snap['created'] ) + $days * DAY_IN_SECONDS ) ) . '</td>';
 			echo '<td>';
 			self::print_verification( $snap['id'] );
 			echo '</td>';

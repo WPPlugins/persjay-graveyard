@@ -57,6 +57,8 @@
 /* ---------- cards ---------- */
 .pjgy-card{background:var(--pjgy-card);border:1px solid var(--pjgy-line);border-radius:var(--pjgy-r);padding:22px 24px;margin-bottom:16px;box-shadow:0 1px 2px rgba(20,20,43,.04),0 14px 30px -24px rgba(20,20,43,.35)}
 .pjgy-card>*:last-child{margin-bottom:0}
+.pjgy-import>summary{cursor:pointer;color:var(--pjgy-indigo);font-weight:650}
+.pjgy-import input[type=file]{max-width:100%}
 .pjgy-reclaim{font-weight:600}
 .pjgy-locked{background:linear-gradient(135deg,#f6f6ff 0%,#fff 70%);border-color:#d9dcff}
 .pjgy-locked h2:before{content:"\f160";font:normal 18px/1 dashicons;color:var(--pjgy-indigo);margin-right:8px;vertical-align:-3px}

@@ -4,7 +4,7 @@ Tags: abandoned plugins, orphaned tables, database cleanup, cleanup, maintenance
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.3.1
+Stable tag: 0.3.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -41,6 +41,7 @@ Before anything is deleted, Persjay Graveyard saves a **snapshot** of the select
 * One-click restore, which never overwrites a table that already exists.
 * A Verify button that reads a snapshot back and checks its SHA-256 checksums and row counts.
 * ZIP downloads of any snapshot.
+* Import a downloaded snapshot ZIP on the original site, then restore it separately, even after the stored original expires.
 * A choice of storage: Automatic, Database, or private ZIP files outside your web root.
 
 Snapshots cover the selected tables only. Keep a separate full site backup as well.
@@ -75,7 +76,11 @@ If you bought a paid plan, install the paid download and activate your license w
 
 = Do I need a paid plan to restore deleted tables? =
 
-No. Automatic snapshots before table deletion, restore, Verify and ZIP downloads are all included in Free. Restoring never requires an active license. Free snapshots are kept for 30 days.
+No. Automatic snapshots before table deletion, restore, Verify, ZIP downloads and ZIP import are all included in Free. Restoring never requires an active license. Free snapshots are kept for 30 days.
+
+= How do I restore a downloaded snapshot ZIP? =
+
+Open Persjay Graveyard > Snapshots > Import snapshot ZIP on the original site. Choose your downloaded ZIP and import it. Graveyard validates the archive, saves it as a new snapshot, and shows its contents and verification details. Choose Restore separately when ready. Existing tables are never overwritten. Imported copies retain the original saved date and get a fresh retention period, so downloaded copies can be recovered after the original expires. ZIP import requires the PHP ZIP extension and a matching site URL and table prefix.
 
 = What happens if a snapshot cannot be saved? =
 
@@ -120,6 +125,11 @@ Yes. Each site can be scanned on its own. The Agency plan adds a Network Admin v
 9. Network Admin: plugin status and usage across every site in a multisite network, with bulk actions and network snapshot retention (Agency).
 
 == Changelog ==
+
+= 0.3.2 =
+* Added: import downloaded snapshot ZIPs from the Snapshots tab on every plan. Imports are validated and saved before a separate Restore action.
+* Imported copies keep the original saved date, receive a new snapshot ID, and start a fresh retention period.
+* ZIP import checks site and table-prefix compatibility, checksums, data records, row counts, archive paths and expansion limits. Imported theme code requires permission to install themes.
 
 = 0.3.1 =
 * Every finding now explains itself: the evidence behind it, how sure the verdict is, and a recommended next step. Leftover tables also show their likely owner, including plugins that were removed from the site.

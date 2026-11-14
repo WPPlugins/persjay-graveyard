@@ -3,7 +3,7 @@
  * Plugin Name:       Persjay Graveyard
  * Plugin URI:        https://persjay.com/plugins/persjay-graveyard/
  * Description:       Find dead, abandoned and leftover plugin clutter, see what it costs, and clean it up safely.
- * Version:           0.3.1
+ * Version:           0.3.2
  * Requires at least: 6.2
  * Requires PHP:      7.4
  * Author:            Jaypee Peros
@@ -24,7 +24,7 @@ if ( defined( 'PJGY_FILE' ) ) {
 	return;
 }
 
-define( 'PJGY_VERSION', '0.3.1' );
+define( 'PJGY_VERSION', '0.3.2' );
 define( 'PJGY_FILE', __FILE__ );
 define( 'PJGY_DIR', plugin_dir_path( __FILE__ ) );
 define( 'PJGY_URL', plugin_dir_url( __FILE__ ) );
