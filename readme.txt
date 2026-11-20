@@ -1,10 +1,10 @@
-=== Persjay Graveyard ===
+=== Persjay Graveyard – Abandoned & Leftover Cleanup ===
 Contributors: jaypeeperos
 Tags: abandoned plugins, orphaned tables, database cleanup, cleanup, maintenance
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.3.2
+Stable tag: 0.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -125,6 +125,17 @@ Yes. Each site can be scanned on its own. The Agency plan adds a Network Admin v
 9. Network Admin: plugin status and usage across every site in a multisite network, with bulk actions and network snapshot retention (Agency).
 
 == Changelog ==
+
+= 0.4.0 =
+* Renamed to Persjay Graveyard – Abandoned & Leftover Cleanup. The slug stays persjay-graveyard.
+* New: Site Health integration. Tools > Site Health shows checks for closed plugins, plugins not updated in years and leftover tables, plus a Persjay Graveyard section on the Info tab. The checks read the last scan only, so Site Health stays fast.
+* Table ownership is more accurate. Gravity Forms, WPML, MemberPress, Solid Security, Amelia, FluentCRM, Fluent Forms, MailPoet, Broken Link Checker, LifterLMS, Tutor LMS, WP Rocket, Formidable Forms, Easy Digital Downloads, EWWW Image Optimizer, WP Activity Log, Paid Member Subscriptions and others are now recognised, and installed plugins also claim tables named with their initials.
+* Fixed: Wordfence's own tables (such as wfconfig and wfls_settings) could be listed as leftovers.
+* Fixed: Persjay Graveyard's own pre-0.3.0 snapshot table could be listed as a leftover. Free installs now move their pre-0.3.0 settings and snapshots over too.
+* Deleting the plugin now removes its settings and saved results. Snapshot storage is kept, so recovery copies are still there if you reinstall.
+* Pro: pin a snapshot to keep it past the retention period, up to 10 at a time. Pins keep protecting their snapshots after a downgrade.
+* Pro: the History tab adds storage and autoload trends: autoloaded options, clutter you could remove, and space freed by cleanups over time. Older scans are kept as one entry per month for the charts.
+* Business: WP-CLI can pin and unpin snapshots (wp graveyard snapshots pin <id>).
 
 = 0.3.2 =
 * Added: import downloaded snapshot ZIPs from the Snapshots tab on every plan. Imports are validated and saved before a separate Restore action.
@@ -254,6 +265,9 @@ Yes. Each site can be scanned on its own. The Agency plan adds a Network Admin v
 * First prototype: scan, autopsy, score, dashboard widget and orphaned table cleanup.
 
 == Upgrade Notice ==
+
+= 0.4.0 =
+Site Health checks, more accurate table ownership (fixes Wordfence and other active plugins' tables being listed as leftovers), and cleanup on uninstall.
 
 = 0.2.12 =
 Table snapshots and restore are now free. Table deletion stops if a recovery snapshot cannot be saved. Snapshots are kept for 30 days; keep a full site backup too.

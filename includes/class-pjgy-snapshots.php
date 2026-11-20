@@ -14,6 +14,8 @@ defined( 'ABSPATH' ) || exit;
 final class PJGY_Snapshots {
 
 	const KEEP_DAYS = 30;
+	const PINNED     = 'pjgy_pinned'; // Snapshot id => time pinned. Pinned snapshots never expire.
+	const MAX_PINNED = 10;
 	const BATCH     = 500;
 	const PART_BYTES = 4194304; // Uncompressed bytes per data file.
 	const VERIFIED   = 'pjgy_verified';
@@ -32,6 +34,7 @@ final class PJGY_Snapshots {
 		add_action( 'admin_post_pjgy_restore', array( __CLASS__, 'handle_restore' ) );
 		add_action( 'admin_post_pjgy_delete_snapshot', array( __CLASS__, 'handle_delete' ) );
 		add_action( 'admin_post_pjgy_verify_snapshot', array( __CLASS__, 'handle_verify' ) );
+		add_action( 'admin_post_pjgy_pin_snapshot', array( __CLASS__, 'handle_pin' ) );
 		add_action( 'pjgy_purge_snapshots', array( __CLASS__, 'purge' ) );
 		add_action( 'init', array( __CLASS__, 'ensure_scheduled' ) );
 	}
@@ -1296,10 +1299,16 @@ final class PJGY_Snapshots {
 		if ( isset( $meta['files'] ) ) {
 			global $wpdb;
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Snapshot storage table owned by this plugin; it must be read fresh, so results are not cached.
-			return (bool) $wpdb->delete( self::storage_table(), array( 'snapshot_id' => $id ) );
+			$done = (bool) $wpdb->delete( self::storage_table(), array( 'snapshot_id' => $id ) );
+		} else {
+			$base = self::base_dir();
+			$done = ! is_wp_error( $base ) && self::remove_dir( $base . '/' . $id );
 		}
-		$base = self::base_dir();
-		return ! is_wp_error( $base ) && self::remove_dir( $base . '/' . $id );
+		// The pin goes only once the snapshot is gone, so a failed delete leaves it protected.
+		if ( $done ) {
+			self::set_pinned( $id, false );
+		}
+		return $done;
 	}
 
 	/**
@@ -1317,11 +1326,123 @@ final class PJGY_Snapshots {
 		$days = self::retention_days();
 		$cut  = time() - max( 1, $days ) * DAY_IN_SECONDS;
 
+		$pinned = self::pinned();
 		foreach ( self::all() as $snap ) {
+			if ( isset( $pinned[ $snap['id'] ] ) ) {
+				continue;
+			}
 			if ( ( $snap['imported'] ?? $snap['created'] ) < $cut ) {
 				self::delete( $snap['id'] );
 			}
 		}
+	}
+
+	/* ------------------------------------------------------------------ pins */
+
+	/**
+	 * Pinned snapshots. Pins are honored on every plan, so a snapshot pinned during a paid plan
+	 * or trial never expires early after a downgrade; only pinning new ones needs Pro.
+	 *
+	 * @return int[] Snapshot id => time pinned.
+	 */
+	public static function pinned() {
+		$pins = get_option( self::PINNED, array() );
+		return is_array( $pins ) ? $pins : array();
+	}
+
+	/**
+	 * Is a snapshot pinned?
+	 *
+	 * @param string $id Snapshot id.
+	 * @return bool
+	 */
+	public static function is_pinned( $id ) {
+		return isset( self::pinned()[ (string) $id ] );
+	}
+
+	/**
+	 * Can the current user pin new snapshots?
+	 *
+	 * @return bool
+	 */
+	public static function can_pin() {
+		return current_user_can( PJGY_Cleanup::capability() ) && PJGY_Plans::can( 'full_cleanup' );
+	}
+
+	/**
+	 * Most snapshots that can be pinned at once.
+	 *
+	 * @return int
+	 */
+	public static function max_pinned() {
+		return max( 1, (int) apply_filters( 'pjgy_max_pinned_snapshots', self::MAX_PINNED ) );
+	}
+
+	/**
+	 * Pins or unpins a snapshot.
+	 *
+	 * @param string $id Snapshot id.
+	 * @param bool   $on Pin or unpin.
+	 * @return true|WP_Error
+	 */
+	public static function set_pinned( $id, $on ) {
+		$id   = (string) $id;
+		$pins = self::pinned();
+		if ( ! $on ) {
+			if ( isset( $pins[ $id ] ) ) {
+				unset( $pins[ $id ] );
+				update_option( self::PINNED, $pins, false );
+			}
+			return true;
+		}
+		if ( isset( $pins[ $id ] ) ) {
+			return true;
+		}
+		if ( ! self::meta( $id ) ) {
+			return new WP_Error( 'pjgy_pin_missing', __( 'That snapshot no longer exists.', 'persjay-graveyard' ) );
+		}
+		// Count only pins whose snapshot still exists, so a removed one never blocks a new pin.
+		$live = 0;
+		foreach ( array_keys( $pins ) as $pin ) {
+			if ( self::meta( (string) $pin ) ) {
+				++$live;
+			} else {
+				unset( $pins[ $pin ] );
+			}
+		}
+		if ( $live >= self::max_pinned() ) {
+			return new WP_Error(
+				'pjgy_pin_limit',
+				/* translators: %d: number of snapshots */
+				sprintf( _n( 'You can pin up to %d snapshot. Unpin one first.', 'You can pin up to %d snapshots. Unpin one first.', self::max_pinned(), 'persjay-graveyard' ), self::max_pinned() )
+			);
+		}
+		$pins[ $id ] = time();
+		update_option( self::PINNED, $pins, false );
+		return true;
+	}
+
+	/** Handles the Pin and Unpin buttons. */
+	public static function handle_pin() {
+		check_admin_referer( 'pjgy_pin_snapshot' );
+		if ( ! current_user_can( PJGY_Cleanup::capability() ) ) {
+			wp_die( esc_html__( 'You are not allowed to do this.', 'persjay-graveyard' ), 403 );
+		}
+		$id = isset( $_POST['snapshot'] ) ? sanitize_text_field( wp_unslash( $_POST['snapshot'] ) ) : '';
+		$on = isset( $_POST['pin'] ) && '1' === $_POST['pin'];
+
+		if ( $on && ! self::can_pin() ) {
+			self::flash( 'error', __( 'Pinning snapshots is part of Pro.', 'persjay-graveyard' ) );
+		} else {
+			$result = self::set_pinned( $id, $on );
+			if ( is_wp_error( $result ) ) {
+				self::flash( 'error', $result->get_error_message() );
+			} else {
+				self::flash( 'success', $on ? __( 'Snapshot pinned. It will not expire until you unpin it.', 'persjay-graveyard' ) : __( 'Snapshot unpinned. It now expires with the retention period.', 'persjay-graveyard' ) );
+			}
+		}
+		wp_safe_redirect( PJGY_Admin::page_url( 'snapshots' ) );
+		exit;
 	}
 
 	/**
@@ -1894,6 +2015,7 @@ final class PJGY_Snapshots {
 			array(
 				/* translators: %d: days */
 				sprintf( __( 'Snapshots expire after %d days and are removed during scheduled cleanup.', 'persjay-graveyard' ), self::retention_days() ),
+				self::can_pin() ? __( 'Pin a snapshot to keep it until you unpin it. Pinned snapshots still count toward database storage.', 'persjay-graveyard' ) : '',
 				__( 'Database storage allows up to 64 MB per snapshot and 256 MB in total. Changing storage applies to new snapshots only.', 'persjay-graveyard' ),
 				__( 'Verify reads a snapshot back without changing anything: the stored copy, checksums, every data line, row counts, theme archives, and whether a restore would be blocked.', 'persjay-graveyard' ),
 				__( 'For full confidence, also test a restore on a disposable copy of the site.', 'persjay-graveyard' ),
@@ -1927,6 +2049,15 @@ final class PJGY_Snapshots {
 			'label' => __( 'Snapshots', 'persjay-graveyard' ),
 			'value' => number_format_i18n( count( $snaps ) ),
 		);
+		$pins = self::pinned();
+		$pin_count = count( array_intersect_key( $pins, array_flip( wp_list_pluck( $snaps, 'id' ) ) ) );
+		if ( $pin_count ) {
+			$facts[] = array(
+				'label' => __( 'Pinned', 'persjay-graveyard' ),
+				/* translators: 1: pinned snapshots, 2: limit */
+				'value' => sprintf( __( '%1$s of %2$s', 'persjay-graveyard' ), number_format_i18n( $pin_count ), number_format_i18n( self::max_pinned() ) ),
+			);
+		}
 		PJGY_Admin::facts( $facts );
 
 		if ( current_user_can( PJGY_Cleanup::capability() ) ) {
@@ -1967,7 +2098,8 @@ final class PJGY_Snapshots {
 		}
 		echo '</tr></thead><tbody>';
 
-		$days = self::retention_days();
+		$days    = self::retention_days();
+		$can_pin = self::can_pin();
 		foreach ( $snaps as $snap ) {
 			echo '<tr>';
 			echo '<td>' . esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $snap['created'] ) );
@@ -1980,7 +2112,19 @@ final class PJGY_Snapshots {
 			echo '<td>' . esc_html( number_format_i18n( $snap['rows'] ) ) . '</td>';
 			echo '<td>' . esc_html( isset( $snap['files'] ) ? __( 'Database', 'persjay-graveyard' ) : __( 'Private files', 'persjay-graveyard' ) ) . '</td>';
 			echo '<td>' . esc_html( size_format( $snap['bytes'] ) ) . '</td>';
-			echo '<td>' . esc_html( wp_date( get_option( 'date_format' ), ( $snap['imported'] ?? $snap['created'] ) + $days * DAY_IN_SECONDS ) ) . '</td>';
+			$pinned = isset( $pins[ $snap['id'] ] );
+			echo '<td>';
+			if ( $pinned ) {
+				echo '<span class="pjgy-badge pjgy-badge-pinned">' . esc_html__( 'Pinned', 'persjay-graveyard' ) . '</span><br><span class="description">' . esc_html__( 'Never expires', 'persjay-graveyard' ) . '</span><br>';
+				self::row_button( 'pjgy_pin_snapshot', 'pjgy_pin_snapshot', $snap['id'], __( 'Unpin', 'persjay-graveyard' ), 'button-link pjgy-pin-toggle', array( 'pin' => '0' ) );
+			} else {
+				echo esc_html( wp_date( get_option( 'date_format' ), ( $snap['imported'] ?? $snap['created'] ) + $days * DAY_IN_SECONDS ) );
+				if ( $can_pin ) {
+					echo '<br>';
+					self::row_button( 'pjgy_pin_snapshot', 'pjgy_pin_snapshot', $snap['id'], __( 'Pin to keep', 'persjay-graveyard' ), 'button-link pjgy-pin-toggle', array( 'pin' => '1' ) );
+				}
+			}
+			echo '</td>';
 			echo '<td>';
 			self::print_verification( $snap['id'] );
 			echo '</td>';
@@ -2008,11 +2152,15 @@ final class PJGY_Snapshots {
 	 * @param string $id     Snapshot id.
 	 * @param string $label  Button text.
 	 * @param string $class  Button classes.
+	 * @param array  $extra  Extra hidden fields.
 	 */
-	private static function row_button( $action, $nonce, $id, $label, $class ) {
+	private static function row_button( $action, $nonce, $id, $label, $class, array $extra = array() ) {
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" class="pjgy-inline">';
 		echo '<input type="hidden" name="action" value="' . esc_attr( $action ) . '">';
 		echo '<input type="hidden" name="snapshot" value="' . esc_attr( $id ) . '">';
+		foreach ( $extra as $name => $value ) {
+			echo '<input type="hidden" name="' . esc_attr( $name ) . '" value="' . esc_attr( $value ) . '">';
+		}
 		wp_nonce_field( $nonce );
 		echo '<button type="submit" class="' . esc_attr( $class ) . '">' . esc_html( $label ) . '</button>';
 		echo '</form>';

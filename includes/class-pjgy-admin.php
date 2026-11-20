@@ -702,7 +702,7 @@ final class PJGY_Admin {
 		} elseif ( 'history' === $tab && ! has_action( 'pjgy_render_tab_history' ) ) {
 			self::render_locked(
 				__( 'History and cleanup results are a Pro feature', 'persjay-graveyard' ),
-				__( 'Pro keeps a record of every scan: the score over time, what changed between scans, and what each cleanup removed, measured in items, storage and autoloaded data.', 'persjay-graveyard' )
+				__( 'Pro keeps a record of every scan: the score over time, what changed between scans, charts of autoloaded data and removable clutter over time, and what each cleanup removed, measured in items, storage and autoloaded data.', 'persjay-graveyard' )
 			);
 		} elseif ( has_action( 'pjgy_render_tab_' . $tab ) && ! in_array( $tab, array( 'overview', 'plugins', 'themes', 'tables' ), true ) ) {
 			do_action( 'pjgy_render_tab_' . $tab, $scan );

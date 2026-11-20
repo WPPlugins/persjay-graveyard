@@ -17,6 +17,8 @@ final class PJGY_History {
 	const OPTION      = 'pjgy_history';
 	const RESULTS     = 'pjgy_results';
 	const MAX         = 90;  // Scan summaries kept.
+	const MONTHLY     = 'pjgy_history_monthly'; // Trend points of scans older than MAX, one per month.
+	const MONTHS      = 36;  // Months of trend points kept.
 	const MAX_RESULTS = 200; // Cleanup entries kept.
 	const MERGE       = 300; // Scans this close together count as one.
 	const AUTOLOAD_MIN_CHANGE = 10240; // Smaller autoload changes are noise.
@@ -119,10 +121,60 @@ final class PJGY_History {
 		}
 
 		if ( count( $all ) > self::MAX ) {
+			self::roll_up( array_slice( $all, 0, count( $all ) - self::MAX ) );
 			$all = array_slice( $all, -self::MAX );
 		}
 
 		update_option( self::OPTION, $all, false );
+	}
+
+	/**
+	 * Keeps the trend numbers of scans that fall out of the detailed history, one per month
+	 * (the last scan of that month), so the trend charts can reach back further.
+	 *
+	 * @param array[] $dropped Summaries leaving the detailed history, oldest first.
+	 */
+	private static function roll_up( array $dropped ) {
+		$months = get_option( self::MONTHLY, array() );
+		$months = is_array( $months ) ? $months : array();
+		foreach ( $dropped as $entry ) {
+			if ( empty( $entry['time'] ) ) {
+				continue;
+			}
+			$months[ gmdate( 'Y-m', (int) $entry['time'] ) ] = array(
+				'time'     => (int) $entry['time'],
+				'score'    => (int) $entry['score'],
+				'autoload' => isset( $entry['autoload'] ) ? $entry['autoload'] : null,
+				'reclaim'  => isset( $entry['reclaim'] ) ? (int) $entry['reclaim'] : 0,
+			);
+		}
+		ksort( $months );
+		if ( count( $months ) > self::MONTHS ) {
+			$months = array_slice( $months, -self::MONTHS, null, true );
+		}
+		update_option( self::MONTHLY, $months, false );
+	}
+
+	/**
+	 * Trend points, oldest first: monthly points of older scans, then every stored scan.
+	 *
+	 * @return array[] Each with time, score, autoload (int|null) and reclaim.
+	 */
+	public static function timeline() {
+		$months = get_option( self::MONTHLY, array() );
+		$out    = array();
+		foreach ( is_array( $months ) ? $months : array() as $entry ) {
+			$out[] = $entry;
+		}
+		foreach ( self::all() as $entry ) {
+			$out[] = array(
+				'time'     => (int) $entry['time'],
+				'score'    => (int) $entry['score'],
+				'autoload' => isset( $entry['autoload'] ) ? $entry['autoload'] : null,
+				'reclaim'  => isset( $entry['reclaim'] ) ? (int) $entry['reclaim'] : 0,
+			);
+		}
+		return $out;
 	}
 
 	/**

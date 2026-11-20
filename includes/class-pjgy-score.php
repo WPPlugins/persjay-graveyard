@@ -175,7 +175,7 @@ final class PJGY_Score {
 		}
 		$text = sprintf(
 			/* translators: 1: points per item, 2: maximum points */
-			__( '%1$d points each, at most %2$d.', 'persjay-graveyard' ),
+			_n( '%1$d point each, at most %2$d.', '%1$d points each, at most %2$d.', (int) $issue['per'], 'persjay-graveyard' ),
 			$issue['per'],
 			$issue['cap']
 		);

@@ -51,7 +51,9 @@ final class PJGY_Scanner {
 		'all-in-one-seo-pack'       => array( 'aioseo' ),
 		'updraftplus'               => array( 'updraft' ),
 		'really-simple-ssl'         => array( 'rsssl' ),
-		'wordfence'                 => array( 'wf' ),
+		// Wordfence names most tables with no separator after "wf" (wfconfig, wfhits); "wf*" matches those.
+		'wordfence'                 => array( 'wf', 'wf*', 'wfls' ),
+		'wordfence-login-security'  => array( 'wfls' ),
 		'ninja-forms'               => array( 'nf3' ),
 		'wp-mail-smtp'              => array( 'wpmailsmtp' ),
 		'the-events-calendar'       => array( 'tec' ),
@@ -79,6 +81,27 @@ final class PJGY_Scanner {
 		'groups'                    => array( 'groups' ),
 		'affiliate-wp'              => array( 'affiliate_wp', 'affwp' ),
 		'woocommerce-subscriptions' => array( 'wcs' ),
+		'gravityforms'              => array( 'gf', 'rg' ),
+		'sitepress-multilingual-cms' => array( 'icl', 'wpml' ),
+		'wpml-string-translation'   => array( 'icl' ),
+		'memberpress'               => array( 'mepr' ),
+		'better-wp-security'        => array( 'itsec' ),
+		'ithemes-security-pro'      => array( 'itsec' ),
+		'ameliabooking'             => array( 'amelia' ),
+		'fluent-crm'                => array( 'fc' ),
+		'fluentcampaign-pro'        => array( 'fc' ),
+		'fluentform'                => array( 'fluentform' ),
+		'mailpoet'                  => array( 'mailpoet' ),
+		'broken-link-checker'       => array( 'blc' ),
+		'lifterlms'                 => array( 'lifterlms' ),
+		'tutor'                     => array( 'tutor' ),
+		'wp-rocket'                 => array( 'wpr' ),
+		'formidable'                => array( 'frm' ),
+		'easy-digital-downloads'    => array( 'edd' ),
+		'ewww-image-optimizer'      => array( 'ewwwio' ),
+		'wp-security-audit-log'     => array( 'wsal' ),
+		'contact-form-cfdb7'        => array( 'db7' ),
+		'paid-member-subscriptions' => array( 'pms' ),
 	);
 
 	/** Display names for the plugins in TABLE_ALIASES, used to name the likely owner of a leftover table. */
@@ -115,6 +138,28 @@ final class PJGY_Scanner {
 		'groups'                         => 'Groups',
 		'affiliate-wp'                   => 'AffiliateWP',
 		'woocommerce-subscriptions'      => 'WooCommerce Subscriptions',
+		'wordfence-login-security'       => 'Wordfence Login Security',
+		'gravityforms'                   => 'Gravity Forms',
+		'sitepress-multilingual-cms'     => 'WPML',
+		'wpml-string-translation'        => 'WPML String Translation',
+		'memberpress'                    => 'MemberPress',
+		'better-wp-security'             => 'Solid Security',
+		'ithemes-security-pro'           => 'Solid Security Pro',
+		'ameliabooking'                  => 'Amelia',
+		'fluent-crm'                     => 'FluentCRM',
+		'fluentcampaign-pro'             => 'FluentCRM Pro',
+		'fluentform'                     => 'Fluent Forms',
+		'mailpoet'                       => 'MailPoet',
+		'broken-link-checker'            => 'Broken Link Checker',
+		'lifterlms'                      => 'LifterLMS',
+		'tutor'                          => 'Tutor LMS',
+		'wp-rocket'                      => 'WP Rocket',
+		'formidable'                     => 'Formidable Forms',
+		'easy-digital-downloads'         => 'Easy Digital Downloads',
+		'ewww-image-optimizer'           => 'EWWW Image Optimizer',
+		'wp-security-audit-log'          => 'WP Activity Log',
+		'contact-form-cfdb7'             => 'Contact Form 7 Database Addon',
+		'paid-member-subscriptions'      => 'Paid Member Subscriptions',
 	);
 
 	/** Core table names (without prefix). */
@@ -922,6 +967,19 @@ final class PJGY_Scanner {
 				$tokens[] = $word . '_' . $words[ $i + 1 ];
 			}
 		}
+		// Initials of a slug with three or more words ("paid-member-subscriptions" -> "pms"). Many
+		// plugins name their tables this way. Claiming them only ever hides tables, never offers one.
+		$parts = array_values( array_filter( explode( '_', preg_replace( '/_(pro|lite|premium|free)$/', '', $base ) ) ) );
+		if ( count( $parts ) >= 3 ) {
+			$initials = '';
+			foreach ( $parts as $part ) {
+				$initials .= $part[0];
+			}
+			if ( strlen( $initials ) <= 6 ) {
+				$tokens[] = $initials;
+			}
+		}
+
 		$edition = preg_replace( '/_(pro|lite|premium|personal|business|developer|free)$/', '', $base );
 		if ( $edition !== $base ) {
 			$tokens[] = $edition;
@@ -954,13 +1012,6 @@ final class PJGY_Scanner {
 	}
 
 	/**
-	 * Does this table suffix (name without prefix) belong to a token?
-	 *
-	 * @param string $suffix Lower-case table suffix.
-	 * @param string $token  Token.
-	 * @return bool
-	 */
-	/**
 	 * Name prefixes safe enough to delete options by: the full slug and the text domain only.
 	 * The loose "first word" token used for detection is left out on purpose.
 	 *
@@ -986,7 +1037,20 @@ final class PJGY_Scanner {
 		return array_values( $tokens );
 	}
 
+	/**
+	 * Does this table suffix (name without prefix) belong to a token?
+	 *
+	 * @param string $suffix Lower-case table suffix.
+	 * @param string $token  Token.
+	 * @return bool
+	 */
 	public static function suffix_matches( $suffix, $token ) {
+		// "abc*" matches names glued straight onto "abc" with no further separator ("wfconfig"),
+		// but not "abcx_y", which is the style other plugins use.
+		if ( '*' === substr( $token, -1 ) ) {
+			$base = substr( $token, 0, -1 );
+			return '' !== $base && 0 === strpos( $suffix, $base ) && false === strpos( $suffix, '_' );
+		}
 		if ( $suffix === $token || 0 === strpos( $suffix, $token . '_' ) ) {
 			return true;
 		}
@@ -1265,7 +1329,7 @@ final class PJGY_Scanner {
 			}
 
 			$suffix_lc = strtolower( $suffix );
-			$skip      = in_array( $suffix_lc, self::CORE_TABLES, true ) || 'pjgy_snapshot_data' === $suffix_lc;
+			$skip      = in_array( $suffix_lc, self::CORE_TABLES, true ) || in_array( $suffix_lc, array( 'pjgy_snapshot_data', 'pg_snapshot_data' ), true ); // Snapshot storage, current and pre-0.3.0.
 
 			foreach ( $others as $other ) {
 				if ( 0 === strpos( $name, $other ) ) {
