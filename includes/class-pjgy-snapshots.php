@@ -19,6 +19,19 @@ final class PJGY_Snapshots {
 	const BATCH     = 500;
 	const PART_BYTES = 4194304; // Uncompressed bytes per data file.
 	const VERIFIED   = 'pjgy_verified';
+	const KEPT       = 'pjgy_snapshot_kept'; // Snapshot id => tables it saved that cleanup then kept.
+	const RESTORE_LOCK  = 'pjgy_restore_lock';
+	const RESTORE_STALE = 600;      // A restore lock not refreshed for this long belongs to a stopped request.
+	const TEMP_PREFIX   = 'pjgyr_'; // Temporary tables a restore builds, then renames into place.
+	const INSERT_ROWS   = 250;      // Rows per INSERT when restoring.
+	const INSERT_BYTES  = 524288;   // Approximate value bytes per INSERT when restoring.
+
+	/**
+	 * Token of the restore running in this request, if any.
+	 *
+	 * @var string|null
+	 */
+	private static $restoring = null;
 
 	/**
 	 * Registers snapshots and recovery for every plan.
@@ -197,10 +210,11 @@ final class PJGY_Snapshots {
 	/**
 	 * Columns that page through a table in a stable order: the primary key, or every column.
 	 *
-	 * @param string $table Table name.
+	 * @param string $table   Table name.
+	 * @param bool   $primary Set to true when the columns are the primary key.
 	 * @return string[]
 	 */
-	private static function order_columns( $table ) {
+	private static function order_columns( $table, &$primary = false ) {
 		global $wpdb;
 		$cols = array();
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -208,11 +222,31 @@ final class PJGY_Snapshots {
 			$cols[ (int) $key['Seq_in_index'] ] = (string) $key['Column_name'];
 		}
 		ksort( $cols );
+		$primary = (bool) $cols;
 		if ( ! $cols ) {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$cols = (array) $wpdb->get_col( $wpdb->prepare( 'SHOW COLUMNS FROM %i', $table ) );
 		}
 		return array_values( array_map( 'strval', $cols ) );
+	}
+
+	/**
+	 * The primary key values of a row, to read on from. Null when a value cannot be sent as text
+	 * (binary keys); reading then continues by offset, which gives the same rows.
+	 *
+	 * @param array    $row   Row.
+	 * @param string[] $order Primary key columns.
+	 * @return string[]|null
+	 */
+	private static function key_after( array $row, array $order ) {
+		$key = array();
+		foreach ( $order as $col ) {
+			if ( ! isset( $row[ $col ] ) || ! mb_check_encoding( (string) $row[ $col ], 'UTF-8' ) ) {
+				return null;
+			}
+			$key[] = (string) $row[ $col ];
+		}
+		return $key;
 	}
 
 	/* ------------------------------------------------------------------ storage */
@@ -603,6 +637,7 @@ final class PJGY_Snapshots {
 	public function create( array $tables, $label = '' ) {
 		global $wpdb;
 
+		self::raise_limits();
 		$database = self::database_mode( true );
 		if ( ! $database && ! class_exists( 'ZipArchive' ) ) {
 			return new WP_Error( 'pjgy_zip', __( 'Private ZIP storage requires the PHP ZIP extension.', 'persjay-graveyard' ) );
@@ -648,17 +683,28 @@ final class PJGY_Snapshots {
 				break;
 			}
 
-			$order      = self::order_columns( $table );
+			$primary    = false;
+			$order      = self::order_columns( $table, $primary );
 			if ( ! $order ) {
 				$error = new WP_Error( 'pjgy_read', sprintf( /* translators: %s: table */ __( 'Could not read the rows of %s.', 'persjay-graveyard' ), $table ) );
 				break;
 			}
 			$table_rows = 0;
 			$offset     = 0;
+			$after      = null; // Primary key of the last row read.
 			do {
-				// The table and every ORDER BY column are identifiers (%i), one placeholder per column.
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
-				$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i ORDER BY ' . implode( ',', array_fill( 0, count( $order ), '%i' ) ) . ' LIMIT %d OFFSET %d', array_merge( array( $table ), $order, array( self::BATCH, $offset ) ) ), ARRAY_A );
+				// Pages after the first continue after the last key read, so every page costs the same
+				// however deep it is. The table and every column are identifiers (%i), one per column.
+				if ( null === $after ) {
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+					$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i ORDER BY ' . implode( ',', array_fill( 0, count( $order ), '%i' ) ) . ' LIMIT %d OFFSET %d', array_merge( array( $table ), $order, array( self::BATCH, $offset ) ) ), ARRAY_A );
+				} elseif ( 1 === count( $order ) ) {
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+					$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i WHERE %i > %s ORDER BY %i LIMIT %d', $table, $order[0], $after[0], $order[0], self::BATCH ), ARRAY_A );
+				} else {
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+					$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i WHERE (' . implode( ',', array_fill( 0, count( $order ), '%i' ) ) . ') > (' . implode( ',', array_fill( 0, count( $order ), '%s' ) ) . ') ORDER BY ' . implode( ',', array_fill( 0, count( $order ), '%i' ) ) . ' LIMIT %d', array_merge( array( $table ), $order, $after, $order, array( self::BATCH ) ) ), ARRAY_A );
+				}
 				if ( null === $rows || '' !== $wpdb->last_error ) {
 					$error = new WP_Error( 'pjgy_read', sprintf( /* translators: %s: table */ __( 'Could not read the rows of %s.', 'persjay-graveyard' ), $table ) );
 					break 2;
@@ -678,6 +724,7 @@ final class PJGY_Snapshots {
 					}
 				}
 				$offset += self::BATCH;
+				$after   = $primary && $rows ? self::key_after( end( $rows ), $order ) : null;
 			} while ( count( $rows ) === self::BATCH );
 
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -1079,8 +1126,13 @@ final class PJGY_Snapshots {
 	/**
 	 * Restores a snapshot. Refuses to touch a table that already exists.
 	 *
+	 * Tables are rebuilt under temporary names and moved into place together at the end, and
+	 * options and scheduled tasks are only put back once every table is in. A restore that fails,
+	 * or a request that is stopped part way (a PHP time limit), therefore leaves nothing half done:
+	 * the temporary tables are dropped straight away, or by the next restore or daily purge.
+	 *
 	 * @param string $id Snapshot id.
-	 * @return array|WP_Error { restored:string[], rows:int }
+	 * @return array|WP_Error { restored:string[], rows:int, extras:int, themes:string[], kept:string[] }
 	 */
 	public static function restore( $id ) {
 		global $wpdb;
@@ -1098,15 +1150,25 @@ final class PJGY_Snapshots {
 			return $base;
 		}
 
+		$meta['tables'] = isset( $meta['tables'] ) && is_array( $meta['tables'] ) ? array_values( array_map( 'strval', $meta['tables'] ) ) : array();
+
 		// Tables must be new, and must belong to this site's prefix. Nothing is overwritten.
+		// A table that cleanup saved but then kept, because it changed, is still here and is left alone.
+		$kept   = self::kept( $id );
+		$tables = array();
+		$skip   = array();
 		foreach ( $meta['tables'] as $table ) {
 			if ( 0 !== strpos( $table, $wpdb->base_prefix ) ) {
 				return new WP_Error( 'pjgy_prefix', __( 'This snapshot was made with a different table prefix and cannot be restored here.', 'persjay-graveyard' ) );
 			}
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) ) ) {
+			if ( self::table_exists( $table ) ) {
+				if ( in_array( $table, $kept, true ) ) {
+					$skip[] = $table;
+					continue;
+				}
 				return new WP_Error( 'pjgy_exists', sprintf( /* translators: %s: table */ __( 'The table %s already exists, so nothing was restored.', 'persjay-graveyard' ), $table ) );
 			}
+			$tables[] = $table;
 		}
 
 		$archive = $base . '/' . $id . '/snapshot.zip';
@@ -1117,12 +1179,35 @@ final class PJGY_Snapshots {
 			}
 		}
 
-		$gz = ! empty( $meta['gz'] );
+		// One restore at a time. A lock left by a request that was stopped is cleared once it is stale.
+		self::clear_stale_restore();
+		$token = strtolower( wp_generate_password( 8, false, false ) );
+		$lock  = array(
+			'token'    => $token,
+			'time'     => time(),
+			'snapshot' => $id,
+			'tables'   => array(),
+		);
+		if ( ! add_option( self::RESTORE_LOCK, $lock, '', false ) ) {
+			return new WP_Error( 'pjgy_restore_busy', __( 'Another restore is still running. Try again in a few minutes.', 'persjay-graveyard' ) );
+		}
+		self::$restoring = $token;
+		register_shutdown_function( array( __CLASS__, 'abandon_restore' ), $token );
+		self::raise_limits();
 
-		$restored    = array();
-		$rows        = 0;
-		$extras_back = 0;
-		$error       = null;
+		// Tables are rebuilt in file order, so a table may refer to one that is not back yet.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$fk_checks = $wpdb->get_var( 'SELECT @@SESSION.foreign_key_checks' );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$wpdb->query( 'SET SESSION foreign_key_checks = 0' );
+
+		$gz     = ! empty( $meta['gz'] );
+		$temp   = array(); // Real table name => temporary name.
+		$extras = array(); // Option and scheduled task lines, put back once the tables are in.
+		$rows   = 0;
+		$batch  = null;
+		$beat   = time();
+		$error  = null;
 
 		foreach ( self::data_files( $meta ) as $name ) {
 			$lines = self::read_lines( $base . '/' . $id . '/' . $name, $gz );
@@ -1135,57 +1220,130 @@ final class PJGY_Snapshots {
 					continue;
 				}
 				$line = json_decode( $raw, true );
-				if ( is_array( $line ) && isset( $line['option'] ) && is_array( $line['option'] ) ) {
-					self::restore_option( $line['option'] ) && ++$extras_back;
-					continue;
-				}
-				if ( is_array( $line ) && isset( $line['cron'] ) && is_array( $line['cron'] ) ) {
-					self::restore_cron( $line['cron'] ) && ++$extras_back;
+				if ( is_array( $line ) && ( ( isset( $line['option'] ) && is_array( $line['option'] ) ) || ( isset( $line['cron'] ) && is_array( $line['cron'] ) ) ) ) {
+					$extras[] = $line;
 					continue;
 				}
 				if ( ! is_array( $line ) || empty( $line['table'] ) || ! in_array( $line['table'], $meta['tables'], true ) ) {
 					$error = new WP_Error( 'pjgy_corrupt', __( 'The snapshot file is damaged.', 'persjay-graveyard' ) );
 					break 2;
 				}
+				if ( in_array( $line['table'], $skip, true ) ) {
+					continue;
+				}
 
 				if ( isset( $line['create'] ) ) {
 					// Only run a statement that creates exactly the table named in the snapshot.
 					$expect = 'CREATE TABLE `' . str_replace( '`', '``', $line['table'] ) . '`';
-					if ( 0 !== strpos( $line['create'], $expect ) ) {
+					if ( ! is_string( $line['create'] ) || 0 !== strpos( $line['create'], $expect ) || isset( $temp[ $line['table'] ] ) ) {
 						$error = new WP_Error( 'pjgy_corrupt', __( 'The snapshot file contains an unexpected statement, so it was not restored.', 'persjay-graveyard' ) );
 						break 2;
 					}
+					if ( ! self::flush_rows( $batch, $rows ) ) {
+						$error = self::insert_error( $batch );
+						break 2;
+					}
+					$tmp              = $wpdb->base_prefix . self::TEMP_PREFIX . $token . '_' . count( $temp );
+					$lock['tables'][] = $tmp;
+					$lock['time']     = time();
+					update_option( self::RESTORE_LOCK, $lock, false ); // Recorded first, so a stopped request can be cleaned up.
 					// This is the table's own SHOW CREATE TABLE output saved in the snapshot. It was checked above to
-					// create exactly the snapshotted table, and wpdb runs a single statement, so it cannot do more.
+					// create exactly the snapshotted table, which is renamed to a temporary name here, and wpdb runs a
+					// single statement, so it cannot do more.
+					$sql = 'CREATE TABLE `' . $tmp . '`' . substr( $line['create'], strlen( $expect ) );
 					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
-					if ( false === $wpdb->query( $line['create'] ) ) {
+					if ( false === $wpdb->query( $sql ) ) {
 						$error = new WP_Error( 'pjgy_create', sprintf( /* translators: %s: table */ __( 'Could not recreate %s.', 'persjay-graveyard' ), $line['table'] ) );
 						break 2;
 					}
-					$restored[] = $line['table'];
-				} elseif ( isset( $line['row'] ) && is_array( $line['row'] ) ) {
-					$row = array();
-					foreach ( $line['row'] as $col => $val ) {
-						$row[ $col ] = is_array( $val ) && isset( $val['b64'] ) ? base64_decode( $val['b64'] ) : $val; // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode
-					}
-					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-					if ( false === $wpdb->insert( $line['table'], $row ) ) {
-						$error = new WP_Error( 'pjgy_insert', sprintf( /* translators: %s: table */ __( 'Could not restore all rows of %s.', 'persjay-graveyard' ), $line['table'] ) );
+					$temp[ $line['table'] ] = $tmp;
+				} elseif ( isset( $line['row'] ) && is_array( $line['row'] ) && $line['row'] && isset( $temp[ $line['table'] ] ) ) {
+					$values = self::row_values( $line['row'] );
+					if ( null === $values ) {
+						$error = new WP_Error( 'pjgy_corrupt', __( 'The snapshot file is damaged.', 'persjay-graveyard' ) );
 						break 2;
 					}
-					++$rows;
+					$cols = array_map( 'strval', array_keys( $line['row'] ) );
+					if ( $batch && ( $batch['table'] !== $line['table'] || $batch['cols'] !== $cols || count( $batch['rows'] ) >= self::INSERT_ROWS || $batch['bytes'] >= self::INSERT_BYTES ) ) {
+						if ( ! self::flush_rows( $batch, $rows ) ) {
+							$error = self::insert_error( $batch );
+							break 2;
+						}
+					}
+					if ( ! $batch ) {
+						$batch = array(
+							'table' => $line['table'],
+							'temp'  => $temp[ $line['table'] ],
+							'cols'  => $cols,
+							'rows'  => array(), // One entry per row.
+							'args'  => array(),
+							'bytes' => 0,
+						);
+					}
+					$batch['rows'][] = 1;
+					$batch['args']   = array_merge( $batch['args'], $values['args'] );
+					$batch['bytes'] += $values['bytes'];
+				} else {
+					$error = new WP_Error( 'pjgy_corrupt', __( 'The snapshot file is damaged.', 'persjay-graveyard' ) );
+					break 2;
+				}
+
+				// Keep the lock fresh while a long restore is still working.
+				if ( time() - $beat >= 30 ) {
+					$beat         = time();
+					$lock['time'] = $beat;
+					update_option( self::RESTORE_LOCK, $lock, false );
 				}
 			}
 		}
 
+		if ( ! $error && ! self::flush_rows( $batch, $rows ) ) {
+			$error = self::insert_error( $batch );
+		}
+
+		// Check once more, then move every table into place in one statement, which is all or nothing.
+		if ( ! $error && $temp ) {
+			foreach ( array_keys( $temp ) as $table ) {
+				if ( self::table_exists( $table ) ) {
+					$error = new WP_Error( 'pjgy_exists', sprintf( /* translators: %s: table */ __( 'The table %s already exists, so nothing was restored.', 'persjay-graveyard' ), $table ) );
+					break;
+				}
+			}
+			if ( ! $error ) {
+				$args = array();
+				foreach ( $temp as $table => $tmp ) {
+					$args[] = $tmp;
+					$args[] = $table;
+				}
+				// One "%i TO %i" pair per table; every name is an identifier placeholder.
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+				if ( false === $wpdb->query( $wpdb->prepare( 'RENAME TABLE ' . implode( ', ', array_fill( 0, count( $temp ), '%i TO %i' ) ), $args ) ) ) {
+					$error = new WP_Error( 'pjgy_rename', __( 'The tables could not be moved into place, so nothing was restored.', 'persjay-graveyard' ) );
+				}
+			}
+		}
+
+		if ( null !== $fk_checks ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$wpdb->query( $wpdb->prepare( 'SET SESSION foreign_key_checks = %d', (int) $fk_checks ) );
+		}
+
 		if ( $error ) {
 			// Leave nothing half restored.
-			foreach ( $restored as $table ) {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.DirectDatabaseQuery.NoCaching
-				$wpdb->query( $wpdb->prepare( 'DROP TABLE IF EXISTS %i', $table ) );
-			}
+			self::drop_temp_tables( $lock['tables'] );
+			self::end_restore();
 			return $error;
 		}
+
+		$extras_back = 0;
+		foreach ( $extras as $line ) {
+			if ( isset( $line['option'] ) ) {
+				self::restore_option( $line['option'] ) && ++$extras_back;
+			} else {
+				self::restore_cron( $line['cron'] ) && ++$extras_back;
+			}
+		}
+		self::end_restore();
 
 		// Themes saved as zips.
 		$themes_back = array();
@@ -1205,11 +1363,195 @@ final class PJGY_Snapshots {
 		do_action( 'pjgy_event', 'snapshot_restored', $id, array() );
 
 		return array(
-			'restored' => $restored,
+			'restored' => array_keys( $temp ),
 			'rows'     => $rows,
 			'extras'   => $extras_back,
 			'themes'   => $themes_back,
+			'kept'     => $skip,
 		);
+	}
+
+	/**
+	 * Whether a table with exactly this name exists.
+	 *
+	 * @param string $table Table name.
+	 * @return bool
+	 */
+	private static function table_exists( $table ) {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		return $table === $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table ) ) );
+	}
+
+	/**
+	 * Values for one saved row, two per column for the fixed IF(%d,NULL,%s) placeholder:
+	 * 1 and '' for NULL, otherwise 0 and the exact saved bytes (binary values decoded).
+	 *
+	 * @param array $row Saved row.
+	 * @return array|null { args:array, bytes:int }, or null when a value is damaged.
+	 */
+	private static function row_values( array $row ) {
+		$args  = array();
+		$bytes = 0;
+		foreach ( $row as $val ) {
+			if ( null === $val ) {
+				array_push( $args, 1, '' );
+				continue;
+			}
+			if ( is_array( $val ) ) {
+				$val = isset( $val['b64'] ) && is_string( $val['b64'] ) ? base64_decode( $val['b64'], true ) : false; // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode
+				if ( false === $val ) {
+					return null;
+				}
+			} elseif ( ! is_scalar( $val ) ) {
+				return null;
+			}
+			array_push( $args, 0, (string) $val );
+			$bytes += strlen( (string) $val );
+		}
+		return array(
+			'args'  => $args,
+			'bytes' => $bytes,
+		);
+	}
+
+	/**
+	 * Inserts a batch of rows with one statement and empties the batch.
+	 *
+	 * @param array|null $batch Pending rows, emptied on success.
+	 * @param int        $rows  Rows restored so far.
+	 * @return bool
+	 */
+	private static function flush_rows( &$batch, &$rows ) {
+		global $wpdb;
+		if ( ! $batch || ! $batch['rows'] ) {
+			$batch = null;
+			return true;
+		}
+		// Rows go back byte for byte as they were saved, and binary values are not text, so wpdb's
+		// text check is skipped for this one query, as wpdb::insert() itself does after its checks.
+		$wpdb->check_current_query = false;
+		// One %i per column, and one IF(%d,NULL,%s) per value: a NULL flag, then the value.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+		$done = $wpdb->query( $wpdb->prepare( 'INSERT INTO %i (' . implode( ',', array_fill( 0, count( $batch['cols'] ), '%i' ) ) . ') VALUES ' . implode( ',', array_fill( 0, count( $batch['rows'] ), '(' . implode( ',', array_fill( 0, count( $batch['cols'] ), 'IF(%d,NULL,%s)' ) ) . ')' ) ), array_merge( array( $batch['temp'] ), $batch['cols'], $batch['args'] ) ) );
+		$wpdb->check_current_query = true;
+		if ( false === $done ) {
+			return false;
+		}
+		$rows += count( $batch['rows'] );
+		$batch = null;
+		return true;
+	}
+
+	/**
+	 * Error for rows that could not be inserted.
+	 *
+	 * @param array|null $batch The batch that failed.
+	 * @return WP_Error
+	 */
+	private static function insert_error( $batch ) {
+		$table = $batch ? $batch['table'] : '';
+		return new WP_Error( 'pjgy_insert', sprintf( /* translators: %s: table */ __( 'Could not restore all rows of %s.', 'persjay-graveyard' ), $table ) );
+	}
+
+	/** Gives a restore or snapshot as much time and memory as the server allows. */
+	private static function raise_limits() {
+		wp_raise_memory_limit( 'admin' );
+		if ( function_exists( 'set_time_limit' ) && false === strpos( (string) ini_get( 'disable_functions' ), 'set_time_limit' ) ) {
+			@set_time_limit( 900 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, Squiz.PHP.DiscouragedFunctions.Discouraged -- Large restores need more than the default 30 seconds.
+		}
+	}
+
+	/**
+	 * Whether a table is one of the temporary tables a restore builds before moving them into place.
+	 *
+	 * @param string $table Table name.
+	 * @return bool
+	 */
+	public static function is_temp_table( $table ) {
+		global $wpdb;
+		return (bool) preg_match( '/^' . preg_quote( $wpdb->base_prefix . self::TEMP_PREFIX, '/' ) . '[a-z0-9]{8}_\d+$/D', (string) $table );
+	}
+
+	/**
+	 * Drops temporary restore tables.
+	 *
+	 * @param string[] $tables Temporary table names.
+	 */
+	private static function drop_temp_tables( array $tables ) {
+		global $wpdb;
+		foreach ( $tables as $table ) {
+			if ( self::is_temp_table( $table ) ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.DirectDatabaseQuery.NoCaching
+				$wpdb->query( $wpdb->prepare( 'DROP TABLE IF EXISTS %i', $table ) );
+			}
+		}
+	}
+
+	/** Releases the restore lock. */
+	private static function end_restore() {
+		self::$restoring = null;
+		delete_option( self::RESTORE_LOCK );
+	}
+
+	/**
+	 * Runs at the end of every request that started a restore. If the restore never finished,
+	 * because PHP stopped the request, its temporary tables are dropped and the lock released.
+	 *
+	 * @param string $token Restore token.
+	 */
+	public static function abandon_restore( $token ) {
+		if ( self::$restoring !== $token ) {
+			return;
+		}
+		wp_cache_delete( self::RESTORE_LOCK, 'options' );
+		$lock = get_option( self::RESTORE_LOCK );
+		if ( is_array( $lock ) && isset( $lock['token'] ) && $lock['token'] === $token ) {
+			self::drop_temp_tables( isset( $lock['tables'] ) ? (array) $lock['tables'] : array() );
+			self::end_restore();
+		}
+	}
+
+	/** Clears the lock and temporary tables of a restore that stopped and was never cleaned up. */
+	public static function clear_stale_restore() {
+		wp_cache_delete( self::RESTORE_LOCK, 'options' );
+		$lock = get_option( self::RESTORE_LOCK );
+		if ( false === $lock ) {
+			return;
+		}
+		if ( is_array( $lock ) && isset( $lock['time'] ) && (int) $lock['time'] > time() - self::RESTORE_STALE ) {
+			return;
+		}
+		self::drop_temp_tables( is_array( $lock ) && isset( $lock['tables'] ) ? (array) $lock['tables'] : array() );
+		delete_option( self::RESTORE_LOCK );
+	}
+
+	/**
+	 * Tables a snapshot saved that cleanup then kept, because they changed after they were saved.
+	 *
+	 * @param string $id Snapshot id.
+	 * @return string[]
+	 */
+	public static function kept( $id ) {
+		$all = get_option( self::KEPT, array() );
+		return is_array( $all ) && isset( $all[ $id ] ) && is_array( $all[ $id ] ) ? array_values( array_map( 'strval', $all[ $id ] ) ) : array();
+	}
+
+	/**
+	 * Records the tables a snapshot saved that were then kept on the site.
+	 *
+	 * @param string   $id     Snapshot id.
+	 * @param string[] $tables Table names; empty forgets the snapshot.
+	 */
+	public static function set_kept( $id, array $tables ) {
+		$all = get_option( self::KEPT, array() );
+		$all = is_array( $all ) ? $all : array();
+		if ( $tables ) {
+			$all[ $id ] = array_values( $tables );
+		} else {
+			unset( $all[ $id ] );
+		}
+		update_option( self::KEPT, $all, false );
 	}
 
 	/**
@@ -1307,6 +1649,9 @@ final class PJGY_Snapshots {
 		// The pin goes only once the snapshot is gone, so a failed delete leaves it protected.
 		if ( $done ) {
 			self::set_pinned( $id, false );
+			if ( self::kept( $id ) ) {
+				self::set_kept( $id, array() );
+			}
 		}
 		return $done;
 	}
@@ -1323,6 +1668,8 @@ final class PJGY_Snapshots {
 
 	/** Removes snapshots past the configured retention period. */
 	public static function purge() {
+		self::clear_stale_restore();
+
 		$days = self::retention_days();
 		$cut  = time() - max( 1, $days ) * DAY_IN_SECONDS;
 
@@ -1548,7 +1895,7 @@ final class PJGY_Snapshots {
 				'success',
 				self::restore_message( $result )
 			);
-			PJGY_Scanner::run();
+			PJGY_Scanner::refresh();
 		}
 
 		wp_safe_redirect( PJGY_Admin::page_url( 'snapshots' ) );
@@ -1575,11 +1922,15 @@ final class PJGY_Snapshots {
 			/* translators: %s: theme names */
 			$parts[] = sprintf( __( 'themes: %s', 'persjay-graveyard' ), implode( ', ', $result['themes'] ) );
 		}
+		$kept = ! empty( $result['kept'] )
+			/* translators: %s: table names */
+			? ' ' . sprintf( __( 'Left alone, because they were never deleted: %s.', 'persjay-graveyard' ), implode( ', ', $result['kept'] ) )
+			: '';
 		if ( ! $parts ) {
-			return __( 'Nothing needed restoring: everything in that snapshot is already back.', 'persjay-graveyard' );
+			return __( 'Nothing needed restoring: everything in that snapshot is already back.', 'persjay-graveyard' ) . $kept;
 		}
 		/* translators: %s: list of what was restored */
-		return sprintf( __( 'Restored %s.', 'persjay-graveyard' ), implode( '; ', $parts ) );
+		return sprintf( __( 'Restored %s.', 'persjay-graveyard' ), implode( '; ', $parts ) ) . $kept;
 	}
 
 	/**
@@ -1849,15 +2200,21 @@ final class PJGY_Snapshots {
 		}
 
 		// 5. Would a restore on this site go ahead?
+		$kept = self::kept( $id );
 		foreach ( $tables as $table ) {
 			if ( 0 !== strpos( $table, $wpdb->base_prefix ) ) {
 				$add( 'warn', __( 'It was made with a different table prefix, so it cannot be restored on this site.', 'persjay-graveyard' ) );
 				break;
 			}
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table ) ) ) ) {
-				/* translators: %s: table name */
-				$add( 'warn', sprintf( __( 'The table %s exists now. A restore would stop until it is renamed or deleted.', 'persjay-graveyard' ), $table ) );
+			if ( self::table_exists( $table ) ) {
+				$add(
+					in_array( $table, $kept, true ) ? 'pass' : 'warn',
+					in_array( $table, $kept, true )
+						/* translators: %s: table name */
+						? sprintf( __( 'The table %s was never deleted, so a restore leaves it alone.', 'persjay-graveyard' ), $table )
+						/* translators: %s: table name */
+						: sprintf( __( 'The table %s exists now. A restore would stop until it is renamed or deleted.', 'persjay-graveyard' ), $table )
+				);
 			}
 		}
 

@@ -25,7 +25,7 @@ final class PJGY_Cleanup {
 	 * is deleted if saving fails.
 	 *
 	 * @param string[] $requested Table names chosen by the user.
-	 * @return array|WP_Error { deleted:string[], skipped:string[], snapshot:string, bytes:int }
+	 * @return array|WP_Error { deleted:string[], skipped:string[], changed:string[], snapshot:string, bytes:int }
 	 */
 	public static function delete_tables( array $requested ) {
 		global $wpdb;
@@ -62,11 +62,16 @@ final class PJGY_Cleanup {
 		if ( ! is_object( $provider ) || ! method_exists( $provider, 'create' ) ) {
 			return new WP_Error( 'pjgy_snapshot_missing', __( 'Snapshots are unavailable, so nothing was deleted.', 'persjay-graveyard' ) );
 		}
-		// Checksums taken now are compared again right before each table is dropped, so a table
-		// that changes after it was saved is kept instead of being deleted with newer data.
-		$checksums = PJGY_Snapshots::checksums( $to_delete );
-		if ( null === $checksums ) {
-			return new WP_Error( 'pjgy_snapshot_failed', __( 'The selected tables could not be checked, so nothing was deleted.', 'persjay-graveyard' ) );
+		// Each table's checksum is compared again right before it is dropped, so a table that changes
+		// after it was saved is kept instead of being deleted with newer data. The built-in provider
+		// records the checksums of exactly what it saved; another provider's are taken here instead.
+		$own       = $provider instanceof PJGY_Snapshots;
+		$checksums = null;
+		if ( ! $own ) {
+			$checksums = PJGY_Snapshots::checksums( $to_delete );
+			if ( null === $checksums ) {
+				return new WP_Error( 'pjgy_snapshot_failed', __( 'The selected tables could not be checked, so nothing was deleted.', 'persjay-graveyard' ) );
+			}
 		}
 		$snapshot = $provider->create( $to_delete, 'orphaned-tables' );
 		if ( is_wp_error( $snapshot ) ) {
@@ -84,17 +89,27 @@ final class PJGY_Cleanup {
 		}
 		$snapshot_id = $snapshot;
 
+		if ( $own ) {
+			$meta      = PJGY_Snapshots::meta( $snapshot_id );
+			$checksums = $meta && isset( $meta['checksums'] ) && is_array( $meta['checksums'] ) ? $meta['checksums'] : PJGY_Snapshots::checksums( $to_delete );
+			if ( null === $checksums ) {
+				PJGY_Snapshots::delete( $snapshot_id );
+				return new WP_Error( 'pjgy_snapshot_failed', __( 'The selected tables could not be checked, so nothing was deleted.', 'persjay-graveyard' ) );
+			}
+		}
+
 		$sizes = array();
 		foreach ( PJGY_Scanner::all_tables() as $info ) {
 			$sizes[ $info['name'] ] = (int) $info['bytes'];
 		}
 
 		$deleted = array();
+		$changed = array();
 		$bytes   = 0;
 		foreach ( $to_delete as $table ) {
 			$now = PJGY_Snapshots::checksums( array( $table ) );
-			if ( null === $now || $now[ $table ] !== $checksums[ $table ] ) {
-				$skipped[] = $table;
+			if ( null === $now || ! isset( $checksums[ $table ] ) || (string) $now[ $table ] !== (string) $checksums[ $table ] ) {
+				$changed[] = $table;
 				continue;
 			}
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -105,6 +120,31 @@ final class PJGY_Cleanup {
 				$deleted[] = $table;
 				$bytes    += isset( $sizes[ $table ] ) ? $sizes[ $table ] : 0;
 			}
+		}
+		$kept    = array_values( array_diff( $to_delete, $deleted ) );
+		$skipped = array_values( array_unique( array_merge( $skipped, $changed ) ) );
+
+		if ( ! $deleted ) {
+			// Nothing was removed, so the snapshot would only restore tables that are still here.
+			if ( $own ) {
+				PJGY_Snapshots::delete( $snapshot_id );
+			}
+			PJGY_Scanner::flush_table_cache();
+			if ( $changed ) {
+				return new WP_Error(
+					'pjgy_changed',
+					sprintf(
+						/* translators: %s: table names */
+						__( 'Nothing was deleted: %s changed after it was saved, so it was kept. Something may still be using it. Scan again before deleting it.', 'persjay-graveyard' ),
+						implode( ', ', $changed )
+					)
+				);
+			}
+			return new WP_Error( 'pjgy_drop_failed', __( 'The database refused to delete the selected tables, so nothing was deleted.', 'persjay-graveyard' ) );
+		}
+		if ( $kept && $own ) {
+			// Restoring this snapshot must leave the kept tables, which are still on the site, alone.
+			PJGY_Snapshots::set_kept( $snapshot_id, $kept );
 		}
 
 		PJGY_Scanner::flush_table_cache();
@@ -138,6 +178,7 @@ final class PJGY_Cleanup {
 		return array(
 			'deleted'  => $deleted,
 			'skipped'  => $skipped,
+			'changed'  => $changed,
 			'snapshot' => $snapshot_id,
 			'bytes'    => $bytes,
 		);

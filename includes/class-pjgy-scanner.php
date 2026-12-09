@@ -26,6 +26,21 @@ final class PJGY_Scanner {
 	const RESUME_MAX    = 20;     // Background passes per hour, a safety stop.
 	const LOOKUP_CAP    = 12;     // New WordPress.org lookups per scan, to keep a scan fast.
 	const CACHE_SECONDS = 604800; // 7 days.
+
+	/**
+	 * True during a refresh: no WordPress.org requests are made, and a plugin or theme whose cached
+	 * answer has expired keeps what the last scan found until the next full scan.
+	 *
+	 * @var bool
+	 */
+	private static $offline = false;
+
+	/**
+	 * The scan a refresh falls back on.
+	 *
+	 * @var array|null
+	 */
+	private static $previous = null;
 	const OWNERSHIP_OPTION = 'pjgy_ownership';
 	const KNOWN_OPTION     = 'pjgy_known_plugins';
 	const KNOWN_MAX        = 300;
@@ -458,6 +473,44 @@ final class PJGY_Scanner {
 	}
 
 	/**
+	 * Rescans the site without waiting on WordPress.org, for use straight after a cleanup or restore.
+	 * Everything on the site is measured again; WordPress.org answers come from the cache or the
+	 * last scan. It fires pjgy_scan_completed like a full scan.
+	 *
+	 * @return array
+	 */
+	public static function refresh() {
+		self::$offline  = true;
+		self::$previous = self::last();
+		try {
+			return self::run();
+		} finally {
+			self::$offline  = false;
+			self::$previous = null;
+		}
+	}
+
+	/**
+	 * What the last scan found for a plugin or theme, for a refresh to fall back on.
+	 *
+	 * @param string   $kind   plugins or themes.
+	 * @param string   $key    Plugin file or theme folder.
+	 * @param string[] $fields Fields to copy.
+	 * @return array|null
+	 */
+	private static function previous_lookup( $kind, $key, array $fields ) {
+		$last = self::$previous;
+		if ( ! is_array( $last ) || empty( $last[ $kind ][ $key ] ) || ! is_array( $last[ $kind ][ $key ] ) ) {
+			return null;
+		}
+		$prev = $last[ $kind ][ $key ];
+		if ( empty( $prev['status'] ) || in_array( $prev['status'], array( 'pending', 'ignored' ), true ) ) {
+			return null;
+		}
+		return array_intersect_key( $prev, array_flip( $fields ) );
+	}
+
+	/**
 	 * Runs a full scan and stores the result.
 	 *
 	 * @return array
@@ -599,7 +652,10 @@ final class PJGY_Scanner {
 				$entry['note']   = __( 'Updates come from the vendor, not WordPress.org. Nothing to check here.', 'persjay-graveyard' );
 			} else {
 				$info = self::lookup( self::wporg_slug( $file ), $lookups, $failed );
-				if ( null === $info ) {
+				$prev = null === $info && self::$offline ? self::previous_lookup( 'plugins', $file, array( 'status', 'last_updated', 'closed_date', 'closed_reason', 'note', 'match', 'wporg_name' ) ) : null;
+				if ( $prev ) {
+					$entry = array_merge( $entry, $prev );
+				} elseif ( null === $info ) {
 					$entry['status'] = 'pending';
 					$entry['note']   = __( 'Not checked yet. It finishes in the background, or scan again to continue.', 'persjay-graveyard' );
 				} else {
@@ -731,7 +787,7 @@ final class PJGY_Scanner {
 			return $cached;
 		}
 
-		if ( $lookups >= (int) apply_filters( 'pjgy_lookup_cap', self::LOOKUP_CAP ) ) {
+		if ( self::$offline || $lookups >= (int) apply_filters( 'pjgy_lookup_cap', self::LOOKUP_CAP ) ) {
 			return null;
 		}
 		++$lookups;
@@ -1192,7 +1248,10 @@ final class PJGY_Scanner {
 				$entry['note']   = __( 'Updates come from the vendor, not WordPress.org. Nothing to check here.', 'persjay-graveyard' );
 			} else {
 				$info = self::theme_lookup( $stylesheet, $lookups );
-				if ( null === $info ) {
+				$prev = null === $info && self::$offline ? self::previous_lookup( 'themes', $stylesheet, array( 'status', 'last_updated', 'note', 'wporg_name' ) ) : null;
+				if ( $prev ) {
+					$entry = array_merge( $entry, $prev );
+				} elseif ( null === $info ) {
 					$entry['note'] = __( 'Not checked yet. Scan again to finish checking themes.', 'persjay-graveyard' );
 				} elseif ( 'open' !== $info['state'] || ! self::names_compatible( $entry['name'], $info['name'] ) ) {
 					$entry['status'] = 'vendor';
@@ -1246,7 +1305,7 @@ final class PJGY_Scanner {
 		if ( is_array( $cached ) ) {
 			return $cached;
 		}
-		if ( $lookups >= self::THEME_LOOKUP_CAP ) {
+		if ( self::$offline || $lookups >= self::THEME_LOOKUP_CAP ) {
 			return null;
 		}
 		++$lookups;
@@ -1330,6 +1389,7 @@ final class PJGY_Scanner {
 
 			$suffix_lc = strtolower( $suffix );
 			$skip      = in_array( $suffix_lc, self::CORE_TABLES, true ) || in_array( $suffix_lc, array( 'pjgy_snapshot_data', 'pg_snapshot_data' ), true ); // Snapshot storage, current and pre-0.3.0.
+			$skip      = $skip || ( class_exists( 'PJGY_Snapshots' ) && PJGY_Snapshots::is_temp_table( $name ) ); // A restore in progress.
 
 			foreach ( $others as $other ) {
 				if ( 0 === strpos( $name, $other ) ) {

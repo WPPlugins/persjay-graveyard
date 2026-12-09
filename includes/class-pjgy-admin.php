@@ -384,17 +384,27 @@ final class PJGY_Admin {
 			if ( $result['snapshot'] ) {
 				$msg .= ' ' . __( 'A snapshot was saved first, so you can restore them.', 'persjay-graveyard' );
 			}
-			if ( $result['skipped'] ) {
+			$changed = isset( $result['changed'] ) ? $result['changed'] : array();
+			$other   = array_diff( $result['skipped'], $changed );
+			if ( $changed ) {
+				$msg .= ' ' . sprintf(
+					/* translators: %s: table names */
+					__( 'Kept, because they changed after they were saved and may still be in use: %s. Scan again before deleting them.', 'persjay-graveyard' ),
+					implode( ', ', $changed )
+				);
+			}
+			if ( $other ) {
 				$msg .= ' ' . sprintf(
 					/* translators: %s: table names */
 					__( 'Skipped: %s.', 'persjay-graveyard' ),
-					implode( ', ', $result['skipped'] )
+					implode( ', ', $other )
 				);
 			}
 			self::flash( 'success', $msg );
 
-			// Refresh the saved scan so the screens match reality.
-			PJGY_Scanner::run();
+			// Refresh the saved scan so the screens match reality. WordPress.org answers are reused,
+			// so the page comes back without waiting on the network.
+			PJGY_Scanner::refresh();
 		}
 
 		wp_safe_redirect( self::page_url( 'tables' ) );

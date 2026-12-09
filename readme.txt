@@ -1,14 +1,14 @@
-=== Persjay Graveyard – Abandoned & Leftover Cleanup ===
+=== Persjay Graveyard – Find Closed & Abandoned Plugins ===
 Contributors: jaypeeperos
-Tags: abandoned plugins, orphaned tables, database cleanup, cleanup, maintenance
+Tags: abandoned plugins, orphaned tables, database cleanup, cleanup, security
 Requires at least: 6.2
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 0.4.0
+Stable tag: 0.4.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Find closed and abandoned plugins, unused themes and tables left by removed plugins, with the evidence for each and snapshot-protected cleanup.
+Check your site for plugins closed on WordPress.org or abandoned by their authors, plus tables left behind. Clean up with a snapshot first.
 
 == Description ==
 
@@ -125,6 +125,16 @@ Yes. Each site can be scanned on its own. The Agency plan adds a Network Admin v
 9. Network Admin: plugin status and usage across every site in a multisite network, with bulk actions and network snapshot retention (Agency).
 
 == Changelog ==
+
+= 0.4.1 =
+* Restores are safer. Tables are rebuilt under temporary names and moved into place together only once every row is back, so a restore that fails or is stopped by a server time limit leaves nothing half restored. Leftover temporary tables are removed automatically, and only one restore runs at a time.
+* Options and scheduled tasks are put back only after all tables are restored, so a failed restore no longer leaves some of them behind.
+* Restores are faster: rows go back in batches instead of one at a time.
+* Fixed: a restore could be refused because a table with a similar name existed.
+* Fixed: if a table changed after it was saved, its snapshot could not be restored later. A restore now leaves such kept tables alone, and Verify says so.
+* When selected tables change after they are saved and nothing is deleted, the message now says so clearly and the unused snapshot is removed. Kept tables are listed separately from other skipped tables.
+* Faster cleanup of large tables: each table is read fewer times, and snapshots read rows by key, so big tables no longer slow down page by page.
+* The screen comes back sooner after deleting or restoring tables: the follow-up rescan reuses known WordPress.org results instead of waiting on the network.
 
 = 0.4.0 =
 * Renamed to Persjay Graveyard – Abandoned & Leftover Cleanup. The slug stays persjay-graveyard.
@@ -265,6 +275,9 @@ Yes. Each site can be scanned on its own. The Agency plan adds a Network Admin v
 * First prototype: scan, autopsy, score, dashboard widget and orphaned table cleanup.
 
 == Upgrade Notice ==
+
+= 0.4.1 =
+Safer, faster snapshot restores that never leave tables half restored, plus clearer results when tables change during cleanup.
 
 = 0.4.0 =
 Site Health checks, more accurate table ownership (fixes Wordfence and other active plugins' tables being listed as leftovers), and cleanup on uninstall.

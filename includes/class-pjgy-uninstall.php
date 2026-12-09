@@ -20,7 +20,7 @@ final class PJGY_Uninstall {
 		'pjgy_last_scan', 'pjgy_notice', 'pjgy_migrated', 'pjgy_schedule', 'pjgy_activity', 'pjgy_known_closed',
 		'pjgy_alerts', 'pjgy_queue_rules', 'pjgy_seen', 'pjgy_queue', 'pjgy_rejected', 'pjgy_brand', 'pjgy_ignored',
 		'pjgy_history', 'pjgy_history_monthly', 'pjgy_results', 'pjgy_ownership', 'pjgy_known_plugins',
-		'pjgy_verified', 'pjgy_log_days', 'pjgy_pinned',
+		'pjgy_verified', 'pjgy_log_days', 'pjgy_pinned', 'pjgy_snapshot_kept', 'pjgy_restore_lock',
 	);
 
 	/** Scheduled events. */
