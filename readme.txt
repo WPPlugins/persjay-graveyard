@@ -4,7 +4,7 @@ Tags: abandoned plugins, orphaned tables, database cleanup, cleanup, security
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 0.4.1
+Stable tag: 0.4.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -125,6 +125,9 @@ Yes. Each site can be scanned on its own. The Agency plan adds a Network Admin v
 9. Network Admin: plugin status and usage across every site in a multisite network, with bulk actions and network snapshot retention (Agency).
 
 == Changelog ==
+
+= 0.4.2 =
+* Changed: the plugin is now called "Persjay Graveyard – Find Closed & Abandoned Plugins". Features and settings are unchanged.
 
 = 0.4.1 =
 * Restores are safer. Tables are rebuilt under temporary names and moved into place together only once every row is back, so a restore that fails or is stopped by a server time limit leaves nothing half restored. Leftover temporary tables are removed automatically, and only one restore runs at a time.
@@ -275,6 +278,9 @@ Yes. Each site can be scanned on its own. The Agency plan adds a Network Admin v
 * First prototype: scan, autopsy, score, dashboard widget and orphaned table cleanup.
 
 == Upgrade Notice ==
+
+= 0.4.2 =
+New plugin name only. No functional changes.
 
 = 0.4.1 =
 Safer, faster snapshot restores that never leave tables half restored, plus clearer results when tables change during cleanup.
